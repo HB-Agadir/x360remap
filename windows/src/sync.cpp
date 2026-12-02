@@ -1,4 +1,5 @@
 #include "sync.h"
+#include "status_devices_win.h"
 
 #include <condition_variable>
 #include <cstdio>
@@ -485,6 +486,7 @@ std::vector<PluggedDev> g_plugged;
 bool     g_statusPending = false;
 double   g_statusAskedAt = -100.0, g_statusFreshAt = -100.0;
 uint32_t g_statusUptime = 0;
+bool     g_statusPlayersMerged = false;   // "players" of the status (Scroll Lock / players_merged.txt)
 
 void ApplyStatus(const std::string& json) {
     rapidjson::Document d;
@@ -496,6 +498,7 @@ void ApplyStatus(const std::string& json) {
     g_statusUptime = up;
     if (!alive) return;
     g_plugged.clear();
+    g_statusPlayersMerged = d.HasMember("players") && d["players"].IsString() && !strcmp(d["players"].GetString(), "merged");
     if (d.HasMember("devices") && d["devices"].IsArray()) {
         const rapidjson::Value& a = d["devices"];
         for (rapidjson::SizeType i = 0; i < a.Size(); i++) {
@@ -503,7 +506,7 @@ void ApplyStatus(const std::string& json) {
                 !a[i]["pid"].IsString() || !a[i].HasMember("kind") || !a[i]["kind"].IsString()) continue;
             const std::string kind = a[i]["kind"].GetString();
             PluggedDev p;
-            p.kind = kind == "keyboard" ? 'k' : kind == "mouse" ? 'm' : kind == "controller" ? 'c' : 0;
+            p.kind = StatusDeviceKind(kind.c_str());   // 'x' = original Xbox 360 controller (2026-11-28)
             p.vid = (uint16_t)strtoul(a[i]["vid"].GetString(), nullptr, 16);
             p.pid = (uint16_t)strtoul(a[i]["pid"].GetString(), nullptr, 16);
             if (p.kind) g_plugged.push_back(p);
@@ -512,7 +515,8 @@ void ApplyStatus(const std::string& json) {
     g_statusFreshAt = plat::Seconds();
 }
 
-bool StatusFresh() { return g_state == LINK_CONNECTED && plat::Seconds() - g_statusFreshAt < 10.0; }
+bool g_statusDemo = false;
+bool StatusFresh() { return g_statusDemo || (g_state == LINK_CONNECTED && plat::Seconds() - g_statusFreshAt < 10.0); }
 
 void WorkerMain() {
     for (;;) {
@@ -860,11 +864,21 @@ int ConsolePlugged(char kind, uint16_t vid, uint16_t pid) {
 
 int ConsolePluggedPads(uint16_t* vid, uint16_t* pid, int max) {
     if (!StatusFresh()) return 0;
-    int n = 0;
-    for (size_t i = 0; i < g_plugged.size() && n < max; i++)
-        if (g_plugged[i].kind == 'c') { vid[n] = g_plugged[i].vid; pid[n] = g_plugged[i].pid; n++; }
-    return n;
+    char kinds[16]; uint16_t vids[16], pids[16];
+    int count = 0;
+    for (size_t i = 0; i < g_plugged.size() && count < 16; i++, count++) {
+        kinds[count] = g_plugged[i].kind; vids[count] = g_plugged[i].vid; pids[count] = g_plugged[i].pid;
+    }
+    return PadsXboxFirst(kinds, vids, pids, count, vid, pid, max);
 }
+
+void DemoPlugged(char kind, uint16_t vid, uint16_t pid) {
+    PluggedDev p; p.kind = kind; p.vid = vid; p.pid = pid;
+    g_plugged.push_back(p);
+    g_statusDemo = true;
+}
+
+bool ConsolePlayersMerged() { return StatusFresh() && g_statusPlayersMerged; }
 
 bool ConsoleHasPlugged(char kind) {
     if (!StatusFresh()) return false;

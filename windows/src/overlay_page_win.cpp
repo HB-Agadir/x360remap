@@ -214,6 +214,7 @@ void DrawOverlayPageWin(float w, float h, int& tab) {
     if (!s_tex || !OverlaySameLook(s_shown, s_set) || !SameLive(live, s_liveShown)) {
         static std::vector<unsigned char> s_pixels;
         s_pixels.resize((size_t)OVPV_W * OVPV_H * 4);
+        OverlayPreviewSetFrench(GetLanguage() == LANG_FR);
         OverlayPreviewRenderLive(s_set, &live, &s_pixels[0], OVPV_W * 4, PackTexel, &s_blockX, &s_blockY, &s_blockW, &s_blockH);
         ModelReleaseTexture(s_tex);
         s_tex = ModelCreateTexture(&s_pixels[0], OVPV_W, OVPV_H);
@@ -282,93 +283,136 @@ void DrawOverlayPageWin(float w, float h, int& tab) {
     float y = ry + 64.0f;
 
     Section(cx, y, L4("INFOS CONSOLE", "CONSOLE INFO", "INFO DE CONSOLA", "INFO DO CONSOLE"));
-    Txt(g_fontGBody, 16.0f, cx, y + 24.0f, kTxt, L4("FPS, CPU, GPU en haut \xC3\xA0 droite", "FPS, CPU, GPU at the top right",
-                                                  "FPS, CPU, GPU arriba a la derecha", "FPS, CPU, GPU no canto superior direito"));
+    Txt(g_fontGBody, 16.0f, cx, y + 24.0f, kTxt, L4("FPS, temp\xC3\xA9ratures...", "FPS, temperatures...", "FPS, temperaturas...", "FPS, temperaturas..."));
+    // The info panel options take the place of the sections below (the card has no room for both).
+    static bool s_statsPage = false;
+    if (PillButton("##ovw_stopt", cx + cw - 162.0f, y + 18.0f, 104.0f, 30.0f,
+                   s_statsPage ? L4("Retour", "Back", "Volver", "Voltar") : L4("Options", "Options", "Opciones", "Op\xC3\xA7\xC3\xB5" "es"), s_statsPage))
+        s_statsPage = !s_statsPage;
     if (Toggle("##ovw_stats", cx + cw - 48.0f, y + 20.0f, s.showStats)) s.showStats = !s.showStats;
     Txt(g_fontGSmall, 14.0f, cx, y + 46.0f, kTxt3, L4("En jeu : touche du raccourci + I", "In game: shortcut key + I", "En el juego: atajo + I", "No jogo: atalho + I"));
     y += 78.0f;
 
-    Section(cx, y, L4("AIDE AUX TOUCHES", "INPUT HELP", "AYUDA DE TECLAS", "AJUDA DE TECLAS"));
-    {
-        const char* labels[3] = { L4("Aucune", "None", "Ninguna", "Nenhuma"), L4("Clavier", "Keyboard", "Teclado", "Teclado"),
-                                  L4("Manette", "Controller", "Mando", "Controle") };
-        const int cur = s.showKeys ? 1 : (s.showPad ? 2 : 0);
-        const int hit = Segmented("##ovw_help", cx, y + 22.0f, cw, 34.0f, labels, 3, cur);
-        if (hit == 0) s.showKeys = s.showPad = false;
-        if (hit == 1) { s.showKeys = true; s.showPad = false; }
-        if (hit == 2) { s.showPad = true; s.showKeys = false; }
-    }
-    y += 72.0f;
-
-    Section(cx, y, L4("COULEURS", "COLOURS", "COLORES", "CORES"));
-    {
-        // theme presets: two-tone dots
-        for (int i = 0; i < 5; i++) {
-            const float dx = cx + cw - 5 * 28.0f + i * 28.0f + 12.0f, dy = y + 7.0f;
-            char id[24];
-            _snprintf(id, sizeof(id) - 1, "##ovw_th%d", i); id[sizeof(id) - 1] = 0;
-            bool hot = false;
-            if (Button(id, dx - 11.0f, dy - 11.0f, 22.0f, 22.0f, &hot)) { s.colorOn = kOverlayThemes[i][0]; s.colorOff = kOverlayThemes[i][1]; }
-            const bool cur = s.colorOn == kOverlayThemes[i][0] && s.colorOff == kOverlayThemes[i][1];
-            g_dl->PathArcTo(P(dx, dy), 9.0f * g_k, 1.5708f, 4.7124f, 12);
-            g_dl->PathFillConvex(Col(kOverlayThemes[i][0]));
-            g_dl->PathArcTo(P(dx, dy), 9.0f * g_k, -1.5708f, 1.5708f, 12);
-            g_dl->PathFillConvex(Col(kOverlayThemes[i][1]));
-            if (cur || hot) g_dl->AddCircle(P(dx, dy), 12.0f * g_k, Col(cur ? kGold : 0x7F90A4), 20, 1.5f * g_k);
-        }
-        if (ColourSwatch("##ovw_c0", cx, y + 24.0f, s.colorOn, L4("Appuy\xC3\xA9" "e", "Pressed", "Pulsada", "Pressionada"))) s_picking = 0;
-        if (ColourSwatch("##ovw_c1", cx + cw - 136.0f, y + 24.0f, s.colorOff, L4("Au repos", "Resting", "En reposo", "Em repouso"))) s_picking = 1;
-        if (s_picking >= 0 && !ImGui::IsPopupOpen("##ovw_picker")) {
-            const unsigned c = s_picking == 0 ? s.colorOn : s.colorOff;
-            s_pick[0] = ((c >> 16) & 255) / 255.0f; s_pick[1] = ((c >> 8) & 255) / 255.0f; s_pick[2] = (c & 255) / 255.0f;
-            ImGui::SetNextWindowPos(P(cx - 40.0f, y + 64.0f));
-            ImGui::OpenPopup("##ovw_picker");
-        }
-        if (ImGui::BeginPopup("##ovw_picker")) {
-            ImGui::PushItemWidth(240.0f * g_k);
-            if (ImGui::ColorPicker3("##ovw_pick", s_pick, ImGuiColorEditFlags_NoSidePreview | ImGuiColorEditFlags_PickerHueWheel)) {
-                const unsigned c = ((unsigned)(s_pick[0] * 255.0f + 0.5f) << 16) | ((unsigned)(s_pick[1] * 255.0f + 0.5f) << 8) | (unsigned)(s_pick[2] * 255.0f + 0.5f);
-                if (s_picking == 0) s.colorOn = c; else if (s_picking == 1) s.colorOff = c;
+    if (s_statsPage) {
+        Section(cx, y, L4("AFFICHER", "SHOW", "MOSTRAR", "MOSTRAR"));
+        {
+            // Same order as the HUD_ST_* bits (X360Remap/hud_stats.h).
+            const char* names[7] = { "FPS", L4("Temp\xC3\xA9ratures", "Temperatures", "Temperaturas", "Temperaturas"),
+                                     L4("Heure", "Clock", "Hora", "Hora"), "USB",
+                                     L4("Disque libre", "Free disk", "Disco libre", "Disco livre"),
+                                     L4("M\xC3\xA9moire libre", "Free memory", "Memoria libre", "Mem\xC3\xB3ria livre"),
+                                     L4("R\xC3\xA9seau", "Network", "Red", "Rede") };
+            const float pw2 = (cw - 8.0f) * 0.5f;
+            for (int i = 0; i < 7; i++) {
+                char id[24];
+                _snprintf(id, sizeof(id) - 1, "##ovw_si%d", i); id[sizeof(id) - 1] = 0;
+                const unsigned bit = 1u << i;
+                if (PillButton(id, cx + (i % 2) * (pw2 + 8.0f), y + 22.0f + (i / 2) * 34.0f, pw2, 30.0f, names[i], (s.statsItems & bit) != 0))
+                    s.statsItems ^= bit;
             }
-            ImGui::PopItemWidth();
-            ImGui::EndPopup();
-        } else {
-            s_picking = -1;
         }
-    }
-    y += 76.0f;
-
-    Section(cx, y, L4("STYLE DES TOUCHES", "KEY STYLE", "ESTILO DE TECLAS", "ESTILO DAS TECLAS"));
-    {
-        const char* labels[2] = { L4("Images", "Pictures", "Im\xC3\xA1genes", "Imagens"), L4("Dessin\xC3\xA9" "es", "Drawn", "Dibujadas", "Desenhadas") };
-        const int hit = Segmented("##ovw_style", cx, y + 22.0f, cw, 34.0f, labels, 2, s.style ? 0 : 1);
-        if (hit >= 0) s.style = hit == 0 ? 1 : 0;
-    }
-    y += 72.0f;
-
-    Section(cx, y, L4("RACCOURCI EN JEU (AFFICHER / CACHER)", "IN-GAME SHORTCUT (SHOW / HIDE)", "ATAJO EN EL JUEGO (MOSTRAR / OCULTAR)", "ATALHO NO JOGO (MOSTRAR / OCULTAR)"));
-    {
-        const int key = (int)KeyCaptureHeldCode();
-        const int keyEvent = (key > 0 && key != s_prevKey) ? key : 0;
-        s_prevKey = key;
-        if (s_capturing && keyEvent > 0) {
-            // Only modifier keys (E0-E7, Windows is E3 / E7): the plugin reads any other key as Windows.
-            if (keyEvent >= 0xE0 && keyEvent <= 0xE7) { s.hotkey = (unsigned)keyEvent; s_capturing = false; }
-            else if (keyEvent == 0x29) s_capturing = false;   // Esc
+        y += 166.0f;
+        Section(cx, y, L4("DISPOSITION", "LAYOUT", "DISPOSICI\xC3\x93N", "DISPOSI\xC3\x87\xC3\x83O"));
+        {
+            const char* labels[2] = { L4("En ligne", "Row", "En fila", "Em linha"), L4("En colonne", "Column", "En columna", "Em coluna") };
+            const int hit = Segmented("##ovw_slay", cx, y + 22.0f, cw, 32.0f, labels, 2, s.statsVertical ? 1 : 0);
+            if (hit >= 0) s.statsVertical = hit == 1;
         }
-        char name[16];
-        const char* shown = s_capturing ? L4("Appuie sur Ctrl, Maj, Alt ou Windows", "Press Ctrl, Shift, Alt or Windows",
-                                             "Pulsa Ctrl, May\xC3\xBA" "s, Alt o Windows", "Aperte Ctrl, Shift, Alt ou Windows")
-                                        : OverlayKeyName(s.hotkey, name, sizeof(name));
-        g_dl->AddRectFilled(P(cx, y + 22.0f), P(cx + cw - 110.0f, y + 56.0f), Col(0x060C18), 8.0f * g_k);
-        g_dl->AddRect(P(cx, y + 22.0f), P(cx + cw - 110.0f, y + 56.0f), Col(s_capturing ? kGold : 0x22375A), 8.0f * g_k, ImDrawCornerFlags_All, 1.0f);
-        Txt(s_capturing ? g_fontGBody : g_fontGBodyM, s_capturing ? 14.0f : 18.0f, cx + (cw - 110.0f) * 0.5f, y + (s_capturing ? 31.0f : 29.0f),
-            s_capturing ? kGold : kTxt, shown, 1);
-        if (PillButton("##ovw_hk", cx + cw - 100.0f, y + 22.0f, 100.0f, 34.0f,
-                       s_capturing ? L4("Annuler", "Cancel", "Cancelar", "Cancelar") : L4("Changer", "Change", "Cambiar", "Mudar"), false))
-            s_capturing = !s_capturing;
-    }
+        y += 66.0f;
+        Section(cx, y, L4("COIN", "CORNER", "ESQUINA", "CANTO"));
+        {
+            // Screen order, left to right: top left, top right, bottom left, bottom right.
+            const char* labels[4] = { L4("Haut G.", "Top L.", "Arr. I.", "Cima E."), L4("Haut D.", "Top R.", "Arr. D.", "Cima D."),
+                                      L4("Bas G.", "Bot. L.", "Ab. I.", "Baixo E."), L4("Bas D.", "Bot. R.", "Ab. D.", "Baixo D.") };
+            const int corners[4] = { HUD_CORNER_TL, HUD_CORNER_TR, HUD_CORNER_BL, HUD_CORNER_BR };
+            int cur = 0;
+            for (int i = 0; i < 4; i++) if (corners[i] == s.statsCorner) cur = i;
+            const int hit = Segmented("##ovw_scor", cx, y + 22.0f, cw, 32.0f, labels, 4, cur);
+            if (hit >= 0) s.statsCorner = corners[hit];
+        }
+    } else {
+        Section(cx, y, L4("AIDE AUX TOUCHES", "INPUT HELP", "AYUDA DE TECLAS", "AJUDA DE TECLAS"));
+        {
+            const char* labels[3] = { L4("Aucune", "None", "Ninguna", "Nenhuma"), L4("Clavier", "Keyboard", "Teclado", "Teclado"),
+                                      L4("Manette", "Controller", "Mando", "Controle") };
+            const int cur = s.showKeys ? 1 : (s.showPad ? 2 : 0);
+            const int hit = Segmented("##ovw_help", cx, y + 22.0f, cw, 34.0f, labels, 3, cur);
+            if (hit == 0) s.showKeys = s.showPad = false;
+            if (hit == 1) { s.showKeys = true; s.showPad = false; }
+            if (hit == 2) { s.showPad = true; s.showKeys = false; }
+        }
+        y += 72.0f;
 
+        Section(cx, y, L4("COULEURS", "COLOURS", "COLORES", "CORES"));
+        {
+            // theme presets: two-tone dots
+            for (int i = 0; i < 5; i++) {
+                const float dx = cx + cw - 5 * 28.0f + i * 28.0f + 12.0f, dy = y + 7.0f;
+                char id[24];
+                _snprintf(id, sizeof(id) - 1, "##ovw_th%d", i); id[sizeof(id) - 1] = 0;
+                bool hot = false;
+                if (Button(id, dx - 11.0f, dy - 11.0f, 22.0f, 22.0f, &hot)) { s.colorOn = kOverlayThemes[i][0]; s.colorOff = kOverlayThemes[i][1]; }
+                const bool cur = s.colorOn == kOverlayThemes[i][0] && s.colorOff == kOverlayThemes[i][1];
+                g_dl->PathArcTo(P(dx, dy), 9.0f * g_k, 1.5708f, 4.7124f, 12);
+                g_dl->PathFillConvex(Col(kOverlayThemes[i][0]));
+                g_dl->PathArcTo(P(dx, dy), 9.0f * g_k, -1.5708f, 1.5708f, 12);
+                g_dl->PathFillConvex(Col(kOverlayThemes[i][1]));
+                if (cur || hot) g_dl->AddCircle(P(dx, dy), 12.0f * g_k, Col(cur ? kGold : 0x7F90A4), 20, 1.5f * g_k);
+            }
+            if (ColourSwatch("##ovw_c0", cx, y + 24.0f, s.colorOn, L4("Appuy\xC3\xA9" "e", "Pressed", "Pulsada", "Pressionada"))) s_picking = 0;
+            if (ColourSwatch("##ovw_c1", cx + cw - 136.0f, y + 24.0f, s.colorOff, L4("Au repos", "Resting", "En reposo", "Em repouso"))) s_picking = 1;
+            if (s_picking >= 0 && !ImGui::IsPopupOpen("##ovw_picker")) {
+                const unsigned c = s_picking == 0 ? s.colorOn : s.colorOff;
+                s_pick[0] = ((c >> 16) & 255) / 255.0f; s_pick[1] = ((c >> 8) & 255) / 255.0f; s_pick[2] = (c & 255) / 255.0f;
+                ImGui::SetNextWindowPos(P(cx - 40.0f, y + 64.0f));
+                ImGui::OpenPopup("##ovw_picker");
+            }
+            if (ImGui::BeginPopup("##ovw_picker")) {
+                ImGui::PushItemWidth(240.0f * g_k);
+                if (ImGui::ColorPicker3("##ovw_pick", s_pick, ImGuiColorEditFlags_NoSidePreview | ImGuiColorEditFlags_PickerHueWheel)) {
+                    const unsigned c = ((unsigned)(s_pick[0] * 255.0f + 0.5f) << 16) | ((unsigned)(s_pick[1] * 255.0f + 0.5f) << 8) | (unsigned)(s_pick[2] * 255.0f + 0.5f);
+                    if (s_picking == 0) s.colorOn = c; else if (s_picking == 1) s.colorOff = c;
+                }
+                ImGui::PopItemWidth();
+                ImGui::EndPopup();
+            } else {
+                s_picking = -1;
+            }
+        }
+        y += 76.0f;
+
+        Section(cx, y, L4("STYLE DES TOUCHES", "KEY STYLE", "ESTILO DE TECLAS", "ESTILO DAS TECLAS"));
+        {
+            const char* labels[2] = { L4("Images", "Pictures", "Im\xC3\xA1genes", "Imagens"), L4("Dessin\xC3\xA9" "es", "Drawn", "Dibujadas", "Desenhadas") };
+            const int hit = Segmented("##ovw_style", cx, y + 22.0f, cw, 34.0f, labels, 2, s.style ? 0 : 1);
+            if (hit >= 0) s.style = hit == 0 ? 1 : 0;
+        }
+        y += 72.0f;
+
+        Section(cx, y, L4("RACCOURCI EN JEU (AFFICHER / CACHER)", "IN-GAME SHORTCUT (SHOW / HIDE)", "ATAJO EN EL JUEGO (MOSTRAR / OCULTAR)", "ATALHO NO JOGO (MOSTRAR / OCULTAR)"));
+        {
+            const int key = (int)KeyCaptureHeldCode();
+            const int keyEvent = (key > 0 && key != s_prevKey) ? key : 0;
+            s_prevKey = key;
+            if (s_capturing && keyEvent > 0) {
+                // Only modifier keys (E0-E7, Windows is E3 / E7): the plugin reads any other key as Windows.
+                if (keyEvent >= 0xE0 && keyEvent <= 0xE7) { s.hotkey = (unsigned)keyEvent; s_capturing = false; }
+                else if (keyEvent == 0x29) s_capturing = false;   // Esc
+            }
+            char name[16];
+            const char* shown = s_capturing ? L4("Appuie sur Ctrl, Maj, Alt ou Windows", "Press Ctrl, Shift, Alt or Windows",
+                                                 "Pulsa Ctrl, May\xC3\xBA" "s, Alt o Windows", "Aperte Ctrl, Shift, Alt ou Windows")
+                                            : OverlayKeyName(s.hotkey, name, sizeof(name));
+            g_dl->AddRectFilled(P(cx, y + 22.0f), P(cx + cw - 110.0f, y + 56.0f), Col(0x060C18), 8.0f * g_k);
+            g_dl->AddRect(P(cx, y + 22.0f), P(cx + cw - 110.0f, y + 56.0f), Col(s_capturing ? kGold : 0x22375A), 8.0f * g_k, ImDrawCornerFlags_All, 1.0f);
+            Txt(s_capturing ? g_fontGBody : g_fontGBodyM, s_capturing ? 14.0f : 18.0f, cx + (cw - 110.0f) * 0.5f, y + (s_capturing ? 31.0f : 29.0f),
+                s_capturing ? kGold : kTxt, shown, 1);
+            if (PillButton("##ovw_hk", cx + cw - 100.0f, y + 22.0f, 100.0f, 34.0f,
+                           s_capturing ? L4("Annuler", "Cancel", "Cancelar", "Cancelar") : L4("Changer", "Change", "Cambiar", "Mudar"), false))
+                s_capturing = !s_capturing;
+        }
+
+    }
     // Save / Reset
     const float by = ry + rh - 62.0f;
     if (s_savedAt >= 0.0 && ImGui::GetTime() - s_savedAt < 6.0)
@@ -377,7 +421,9 @@ void DrawOverlayPageWin(float w, float h, int& tab) {
                            "Guardado: pulsa Enviar para la consola", "Salvo: clique em Enviar para o console")
                       : L4("\xC3\x89" "chec de l'enregistrement", "Save failed", "Error al guardar", "Falha ao salvar"));
     if (PillButton("##ovw_reset", cx, by, 120.0f, 44.0f, L4("D\xC3\xA9" "faut", "Defaults", "Por defecto", "Padr\xC3\xA3o"), false)) {
+        const int dm = s.drawMode;   // the test switch is not a look: Defaults keeps it
         s = OverlaySettings();
+        s.drawMode = dm;
         s_capturing = false;
     }
     if (PillButton("##ovw_save", cx + 132.0f, by, cw - 132.0f, 44.0f, L4("Enregistrer", "Save", "Guardar", "Salvar"), true)) {

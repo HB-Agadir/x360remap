@@ -20,7 +20,7 @@ UiMappingModel::UiMappingModel()
       invertY(0),
       mouseDpiMeasured(0),
       buttonTargets(0), buttonTargetCount(0),
-      btnLeft(0), btnRight(0), btnMiddle(0), wheelForward(0), wheelBackward(0),
+      btnLeft(0), btnRight(0), btnMiddle(0), wheelForward(0), wheelBackward(0), sideFront(0), sideBack(0),
       buttonTargetBadge(0), appVersion(0),
       hasSavedDefault(false), requestSaveDefault(false), requestRestoreDefault(false),
       advancedOpen(false), fallbackActive(false),

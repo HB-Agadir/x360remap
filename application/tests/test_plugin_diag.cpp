@@ -44,6 +44,16 @@ int main() {
     g_exists = false;
     CHECK(DiagnoseLaunchIni(&f, Exists).diag == DIAG_LINE_OK);
 
+    // Renamed plugin (YouTube installs: version in the name, own sub-folders).
+    g_exists = true;
+    std::string g = "[Plugins]\nplugin3 = Hdd:\\Homebrew\\Mods\\X360Remap v1.4.1\\X360Remap_1.4.1.xex\n";
+    r = DiagnoseLaunchIni(&g, Exists);
+    CHECK(r.diag == DIAG_LINE_OK);
+    CHECK(r.pluginPath == "Hdd:\\Homebrew\\Mods\\X360Remap v1.4.1\\X360Remap_1.4.1.xex");
+    // A renamed Studio is still not the plugin.
+    std::string h = "[Plugins]\nplugin3 = Hdd:\\Apps\\X360RemapStudio_141.xex\n";
+    CHECK(DiagnoseLaunchIni(&h, Exists).diag == DIAG_NO_LINE);
+
     if (g_fail) { std::printf("%d FAILURE(S)\n", g_fail); return 1; }
     std::printf("ALL PLUGIN DIAG TESTS PASSED\n");
     return 0;

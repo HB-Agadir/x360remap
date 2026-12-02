@@ -28,6 +28,9 @@ void ModelOwnWriteDone();
 int  ModelActiveTab();      // 0 keyboard & mouse, 1 game profiles, 2 how it works, 3 support
 void ModelSetTab(int tab);
 void ModelOpenPad(int index);   // --open=pad: the first USB controller of the console
+void ModelDemoReport(const char* line);   // --open=report-demo: the console problem report page
+void ModelDemoQuit(int stage);
+void ModelDemoHowTo(int topic);           // --open=howto-console0..4: the console How it works page            // --open=quit-demo / quit-ask-demo: the console Quit button / question
 void ModelSelectGame(uint32_t titleId);
 void ModelSkipSplash();
 // A gaming keypad with a known layout is among the console's devices: its

@@ -41,6 +41,9 @@ struct HidButtonMacro {
     uint8_t idx;
     uint8_t stepCount;
     HidMacroStep steps[MAX_MACRO_STEPS];
+    // Turbo (2026-11-28): 1 = the steps play again from the start while the pad
+    // button stays held ("repeat": true). Added last (positional initialisers).
+    uint8_t repeat;
 };
 // Playback of one macro on one pad, advanced at each game read.
 struct MacroPlay { uint8_t step; bool playing, wasHeld, delivered; uint32_t stepStart; };
@@ -137,7 +140,19 @@ struct HidDeviceProfile {
     // -1 = herite du device.
     int32_t antiDeadzoneY;
     int32_t smoothingMs;
+
+    // GIMX method for this game (1.4.2): 0 = as the device (zero-init), 1 = classic stick,
+    // 2 = GIMX with the values below. JSON: "gimx": {"on": true, "deadZone": ...}.
+    int8_t  gimxMode;
+    float   gimxDeadZone, gimxMultX, gimxMultY, gimxExponent, gimxFilter;
+    int32_t gimxBuffer;
+
+    // Macros of this game (2026-11-28, "macros" inside a profile, same form as
+    // the device's). macroCount > 0 replaces the device's macros for this game.
+    const HidButtonMacro* macros;
+    uint8_t macroCount;
 };
+enum { GIMX_MODE_INHERIT = 0, GIMX_MODE_CLASSIC = 1, GIMX_MODE_ON = 2 };
 
 // Disposition des sticks proposee par beaucoup de jeux (ex. Call of Duty :
 // Default / Southpaw / Legacy / Legacy Southpaw). Le plugin produit toujours
@@ -323,6 +338,7 @@ struct DynamicMappingData {
     // rather than relying on remembering that fact.
     std::vector<std::unique_ptr<std::vector<HidButtonMapEntry>>> profileButtonStorage;
     std::vector<std::unique_ptr<std::vector<HidKeyMapEntry>>> profileKeyStorage;
+    std::vector<std::unique_ptr<std::vector<HidButtonMacro>>> profileMacroStorage;
 };
 
 // Action name <-> enum, shared by the JSON parser, the serializer and (later)
@@ -511,6 +527,12 @@ bool SetMouseProfile(uint16_t vid, uint16_t pid, uint32_t titleId,
                       int32_t antiDeadzoneY = -2,   // -2 = ne pas toucher, -1 = herite
                       int32_t smoothingMs = -2);    // -2 = ne pas toucher, -1 = herite
 
+// GIMX settings of an EXISTING game profile (1.4.2), in memory like SetMouseProfile.
+// mode: GIMX_MODE_*; the values are clamped to GIMX's limits. false = no such profile.
+bool SetMouseProfileGimx(uint16_t vid, uint16_t pid, uint32_t titleId, int mode,
+                         float deadZone, float multX, float multY, float exponent,
+                         float filter, int32_t buffer);
+
 extern std::vector<HidDeviceMapping> g_dynamicMappings;
 extern std::vector<std::unique_ptr<DynamicMappingData>> g_dynamicData;
 
@@ -551,6 +573,22 @@ struct SmoothingState {
 void SmoothMouseDelta(SmoothingState* st, uint32_t nowMs, int32_t* dx, int32_t* dy, int32_t windowMs);
 
 HidDeviceMapping* FindMapping(uint16_t vid, uint16_t pid);
+
+// Original Xbox 360 controllers (2026-11-28, CONTRACT.md): device entries with a
+// reserved identity no USB device can have, vid 0000 and pid 3601..3604 for
+// player slots 1..4. Their "buttons" idx is a cell index (Studio kPadFieldNames
+// order) and they have no "axes".
+#define XBOX_PAD_VID      0x0000
+#define XBOX_PAD_PID_BASE 0x3601
+bool IsXboxPadId(uint16_t vid, uint16_t pid);
+uint16_t XboxPadPid(int slot);   // slot 0..3, anything else -> slot 0
+
+// Macros for the running game: the active profile's own macros when it has
+// some, else the device's. map nullptr -> nullptr, *outCount 0.
+const HidButtonMacro* ResolveEffectiveMacros(const HidDeviceMapping* map, uint32_t titleId, uint8_t* outCount);
+// Replaces the macros of the profile titleId (created if absent, other fields
+// inherit), like SetProfileButtonOverride. count 0 = the device's macros again.
+bool SetProfileMacros(uint16_t vid, uint16_t pid, uint32_t titleId, const HidButtonMacro* macros, uint8_t count);
 
 // Last lookup of FindMapping, after X360Remap.json and the built-in mappings.
 // The plugin points it at FindKnownControllerMapping (known_controllers.h);

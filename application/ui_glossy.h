@@ -34,11 +34,14 @@ bool UiGlossyReady();
 void DrawUiGlossyMapping(UiMappingModel& m, int& activeTab, float screenW, float screenH);
 void UiGlossyHeader(int& activeTab, float screenW);   // header + tabs only
 void UiGlossySetExternalTabs(bool on);   // Windows: no tab bar in the header, the app draws its own
+void UiGlossySetExtraTab(const char* label);   // Windows: a sixth tab (Direct aim) after the five shared ones
 
 
 // Previsualisation uniquement : ouvre le menu des peripheriques (0 = claviers,
 // 1 = souris) pour pouvoir le regarder sans clic.
 void UiGlossyOpenDeviceMenu(int which);
+void UiGlossyDemoTurbo();
+void UiGlossyDemoPadAsk();   // screenshots: the "apply this change?" question of the pad page
 
 // ============================================================================
 // PAGES PLEIN ECRAN "Mesurer la souris" et "Calibrer" (2026-09-25)
@@ -116,6 +119,9 @@ struct GlossyGamesModel {
     int*   antiDeadzoneY;     // 2026-09-26, 0 = identique a l'horizontal
     int*   smoothing;         // 2026-09-26, ms
     int*   curveType;   float* curveExp;
+    // GIMX method of this game (1.4.2): gimxMode GIMX_MODE_* (mapping.h); 0 is shown as classic.
+    int*   gimxMode;   float* gimxDz; float* gimxMultX; float* gimxMultY;
+    float* gimxExp;    float* gimxFilter; int* gimxBuffer;
     // sorties
     int   firstVisible, lastVisible;       // indices dans games[] des cases visibles
     bool  reqSave, reqDelete, reqSelect;   // reqSelect : la selection vient de changer
@@ -131,7 +137,8 @@ struct GlossyGamesModel {
     bool        savedOk;
     GlossyGamesModel() : games(0), gameCount(0), selected(-1), filter(0), scrollRow(0), mouseName(0),
         auroraFound(false), bigCover(0), bigW(0), bigH(0), sensitivity(0), deadzone(0), invertY(0), antiDeadzone(0), stickLayout(0), antiDeadzoneY(0), smoothing(0),
-        curveType(0), curveExp(0), firstVisible(0), lastVisible(-1), reqSave(false), reqDelete(false),
+        curveType(0), curveExp(0), gimxMode(0), gimxDz(0), gimxMultX(0), gimxMultY(0), gimxExp(0),
+        gimxFilter(0), gimxBuffer(0), firstVisible(0), lastVisible(-1), reqSave(false), reqDelete(false),
         reqSelect(false), nameEditing(false), nameBuf(0), reqEditName(false), reqSaveExplicit(false),
         reqDeleteAll(false), camState(0), reqDeleteCam(false), savedAt(-1.0), savedOk(false) {}
 };
@@ -142,6 +149,8 @@ void DrawUiGlossyGames(GlossyGamesModel& gm, int& activeTab, float screenW, floa
 // depannage. Page statique : aucune donnee, seulement les onglets.
 // ============================================================================
 void DrawUiGlossyHowTo(int& activeTab, float screenW, float screenH);
+void UiGlossyHowToTopic(int topic);
+bool UiGlossyTakeReportRequest();   // "Send a report" was pressed on How it works   // screenshots: open the How it works page on that topic (0-4)
 
 // Paged tutorial (Windows "How it works", 2026-11-18): two guides (console Studio /
 // Windows app) chosen at the top, one step per page, arrows or Left / Right to move.
@@ -186,6 +195,16 @@ void DrawUiGlossySupport(const GlossySupportModel& sm, int& activeTab, float scr
 // Renvoie false une fois termine (~2 s). Dessine par-dessus la page.
 bool DrawUiGlossySplash(float t, float screenW, float screenH, const char* version);
 void DrawUiGlossyToast(const char* msg, float alpha, float screenW, float screenH);
+// Problem report page (2026-11-30): 0 = nothing yet, 1 = send, 2 = later, 3 = never ask.
+int DrawUiGlossyReport(const char* problemLine, float screenW, float screenH);
+// Quit (2026-11-30): a button in the header (console only), and the question page.
+void UiGlossySetQuitButton(bool on);
+bool UiGlossyTakeQuitRequest();
+bool UiGlossyMenuOpen();
+// The pad page waits for a pad button: the pad must not also move the focus or switch pages.
+bool UiGlossyPadCapturing();
+void UiGlossyCloseMenus();
+int DrawUiGlossyConfirm(const char* title, const char* text, const char* yes, const char* no, float screenW, float screenH);
 // Scrolling news-style band at the bottom (plugin not running and why).
 void DrawUiGlossyTicker(const char* label, const char* msg, float timeSec, float screenW, float screenH);
 
@@ -222,7 +241,8 @@ void DrawUiGlossyOverlay(GlossyOverlayModel& om, int& activeTab, float screenW, 
 // One step: the cells held (bit i = grid cell i) for ms milliseconds, 0 = while the trigger is held;
 // mask 0 = pause. A macro = trigger button idx + its steps.
 struct GlossyPadStep { unsigned mask; int ms; };
-struct GlossyPadMacro { int btn; int stepCount; GlossyPadStep steps[PAD_STEPS_MAX]; };
+// repeat (2026-11-28): turbo, the steps play again while the trigger is held.
+struct GlossyPadMacro { int btn; int stepCount; GlossyPadStep steps[PAD_STEPS_MAX]; bool repeat; };
 struct GlossyPadModel {
     const UiDeviceEntry* pads; int padCount;
     int    sel;                      // controller shown (index in pads)
@@ -250,14 +270,28 @@ struct GlossyPadModel {
     bool   reqSaveButtons, reqSaveStick;
     int    reqBack;                  // 0 keyboard page, 1 mouse page, -1 nothing
     int    reqOpenPad;
+    // Original Xbox 360 controllers, per-game macros, players, guide (2026-11-28).
+    // isXbox: btnIdx / macro btn / liveMask are cells (A B X Y ... order), not HID buttons.
+    bool   isXbox;
+    int    xboxSlot;                 // 0..3 = player 1..4
+    unsigned gameTitle;              // macros shown for this game, 0 = all games (the device's)
+    const char* gameLabel;           // its name for the selector
+    bool   reqGameNext;              // selector clicked: next known game
+    int    playersMerged;            // players_merged.txt present (1) or not (0)
+    int    reqPlayersMerged;         // 0 none, 1 merge, 2 separate
+    bool   showHelp;                 // the "?" page
+    bool   showFirstTime;            // first-time screen of an original controller
+    bool   reqFirstTimeSeen;         // closed: main.cpp writes pad_tutorial_seen.txt
     GlossyPadModel() : pads(0), padCount(0), sel(0), hasKeyboard(false), hasMouse(false), reqRefresh(false), pluginAlive(false),
         appVersion(0), hasEntry(false), hasAxes(false), invertRY(false), deadzone(0), hasLive(false), liveMask(0),
         captureCell(-1), wizard(false), captureUntil(0.0), macroCount(0),
         editMacro(-1), editStep(0), stepScroll(0), macroScroll(0), capTrigger(false), recording(false), recBegan(false),
         recMask(0), recStart(0.0), testing(false), testStart(0.0), heldLastMs(80),
-        reqSaveButtons(false), reqSaveStick(false), reqBack(-1), reqOpenPad(-1) {
+        reqSaveButtons(false), reqSaveStick(false), reqBack(-1), reqOpenPad(-1),
+        isXbox(false), xboxSlot(0), gameTitle(0), gameLabel(0), reqGameNext(false), playersMerged(0), reqPlayersMerged(0),
+        showHelp(false), showFirstTime(false), reqFirstTimeSeen(false) {
         for (int i = 0; i < PAD_CELLS; i++) btnIdx[i] = -1;
-        for (int i = 0; i < PAD_MACROS_MAX; i++) { macros[i].btn = 0; macros[i].stepCount = 0; }
+        for (int i = 0; i < PAD_MACROS_MAX; i++) { macros[i].btn = 0; macros[i].stepCount = 0; macros[i].repeat = false; }
     }
 };
 void DrawUiGlossyPad(GlossyPadModel& pm, int& activeTab, float screenW, float screenH);

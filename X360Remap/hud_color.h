@@ -10,6 +10,17 @@
 
 static uint32_t HudSwap32(uint32_t v) { return (v >> 24) | ((v >> 8) & 0xFF00) | ((v << 8) & 0xFF0000) | (v << 24); }
 
+// a/15 of fg over bg, per channel (RRGGBB). The overlay smooths its text against its
+// own solid panel: the colour under the text is known, the frame is never read.
+static uint32_t HudMixRgb(uint32_t fg, uint32_t bg, uint32_t a) {
+	uint32_t out = 0;
+	for (int shift = 0; shift <= 16; shift += 8) {
+		const uint32_t f = (fg >> shift) & 0xFF, b = (bg >> shift) & 0xFF;
+		out |= ((f * a + b * (15 - a) + 7) / 15) << shift;
+	}
+	return out;
+}
+
 // wide = 2_10_10_10 (components 10 10 10 2 bits), otherwise 8_8_8_8.
 // Returns the 32-bit value the CPU writes (big-endian) to show that colour.
 static uint32_t HudPackColor(uint32_t rgb, bool wide, uint32_t fetch1, uint32_t fetch3) {

@@ -46,6 +46,8 @@ int  ConsolePlugged(char kind, uint16_t vid, uint16_t pid);
 bool ConsoleHasPlugged(char kind);
 // Controllers plugged into the console now, in the plugin's order. Returns the count (<= max).
 int  ConsolePluggedPads(uint16_t* vid, uint16_t* pid, int max);
+void DemoPlugged(char kind, uint16_t vid, uint16_t pid);   // screenshots: a device "plugged" with no console
+bool ConsolePlayersMerged();   // the console's players mode, from its status (2026-11-28)
 bool Busy();
 const std::string& LastError();
 const std::string& PluginVersion();    // "1.3-pre9", empty if unknown

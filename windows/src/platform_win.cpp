@@ -63,6 +63,8 @@ void DefaultSettings() {
     g_settings.checkUpdates = false;
     g_settings.updatePreviews = false;
     g_settings.seenRelease = 0;
+    g_settings.xeniaExe[0] = 0;
+    g_settings.destination = 0;
 }
 
 void LoadSettings() {
@@ -86,6 +88,8 @@ void LoadSettings() {
         else if (key == "check_updates") g_settings.checkUpdates = atoi(val.c_str()) != 0;
         else if (key == "update_previews") g_settings.updatePreviews = atoi(val.c_str()) != 0;
         else if (key == "seen_release") g_settings.seenRelease = _atoi64(val.c_str());
+        else if (key == "xenia_exe")    CopyText(g_settings.xeniaExe, sizeof(g_settings.xeniaExe), val);
+        else if (key == "destination")  g_settings.destination = atoi(val.c_str());
     }
     if (g_settings.ftpPort <= 0 || g_settings.ftpPort > 65535) g_settings.ftpPort = 21;
     if (g_settings.language < 0 || g_settings.language > 3) g_settings.language = 1;
@@ -245,7 +249,9 @@ void SaveSettings() {
       << "auto_connect=" << (g_settings.autoConnect ? 1 : 0) << "\r\n"
       << "check_updates=" << (g_settings.checkUpdates ? 1 : 0) << "\r\n"
       << "update_previews=" << (g_settings.updatePreviews ? 1 : 0) << "\r\n"
-      << "seen_release=" << g_settings.seenRelease << "\r\n";
+      << "seen_release=" << g_settings.seenRelease << "\r\n"
+      << "xenia_exe=" << g_settings.xeniaExe << "\r\n"
+      << "destination=" << g_settings.destination << "\r\n";
     WriteWholeFile(g_dataDir + "settings.ini", o.str());
 }
 

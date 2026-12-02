@@ -23,10 +23,15 @@
 #include "../../application/wizard_session.h"
 #include "../../X360Remap/camera_learn.h"
 #include "../../X360Remap/mapping.h"
+#include "../../X360Remap/xbox_pad.h"
+#include <xinput.h>
 
 #define STBI_NO_STDIO
 #include "../../stb/stb_image.h"
 
+#include "aim_page_win.h"
+#include "welcome_win.h"
+#include "studio_flow_win.h"
 #include "guide_win.h"
 #include "preview_bg_win.h"
 #include "pad_input_win.h"
@@ -36,7 +41,7 @@
 #include "win_i18n.h"
 
 // Same number as the plugin and the console Studio (CONTRACT.md, "Version").
-const char* const kWinAppVersion = "1.4.1-pre";
+const char* const kWinAppVersion = "1.4.2-pre";
 
 namespace {
 
@@ -157,11 +162,12 @@ void ScanPcDevicesIfWanted() {
 void RefreshDevices() {
     static uint64_t s_stamp = ~0ull;
     static uint32_t s_gen = 0, s_pcGen = 0;
-    static int      s_lang = -1;
+    static int      s_lang = -1, s_dest = -1;
     const std::string path = plat::WorkFile("known_devices.txt");
     const uint64_t stamp = plat::FileStamp(path);
-    if (stamp == s_stamp && s_gen == g_cfgGen && s_lang == (int)GetLanguage() && s_pcGen == g_pcGen) return;
-    s_stamp = stamp; s_gen = g_cfgGen; s_lang = (int)GetLanguage(); s_pcGen = g_pcGen;
+    const int dest = plat::Settings().destination;
+    if (stamp == s_stamp && s_gen == g_cfgGen && s_lang == (int)GetLanguage() && s_pcGen == g_pcGen && s_dest == dest) return;
+    s_stamp = stamp; s_gen = g_cfgGen; s_lang = (int)GetLanguage(); s_pcGen = g_pcGen; s_dest = dest;
 
     g_keyboards.clear();
     g_mice.clear();
@@ -171,10 +177,10 @@ void RefreshDevices() {
         if (known[i].isPad) { g_padNames.push_back(known[i]); continue; }   // USB controller (C line): its own pill
         AddDevice(known[i].isMouse ? g_mice : g_keyboards, known[i].vid, known[i].pid, known[i].isMouse, known[i].name);
     }
-    // PC devices the user said are the same as on the console.
+    // PC devices the user said are the same as on the console; all of them when Xenia is a destination.
     for (size_t i = 0; i < g_pcDevices.size(); i++) {
         const plat::PcDevice& d = g_pcDevices[i];
-        if (d.kind == 'G' || PcAnswer(d.vid, d.pid, d.kind) != 1) continue;
+        if (d.kind == 'G' || !StudioListPcDevice(dest, PcAnswer(d.vid, d.pid, d.kind))) continue;
         const std::string name = (d.name.empty() ? std::string() : d.name + " ") + "(PC)";
         AddDevice(d.kind == 'M' ? g_mice : g_keyboards, d.vid, d.pid, d.kind == 'M', name.c_str());
     }
@@ -209,6 +215,7 @@ int   g_mouseAntiDeadzoneY = 0, g_mouseSmoothing = 0;
 bool  g_mouseInvertY = false;
 float g_mouseCountsPerCm = 0.0f;
 int   g_btnLeft = 0, g_btnRight = 0, g_btnMiddle = 0, g_wheelFwd = 0, g_wheelBack = 0;
+int   g_sideFront = 0, g_sideBack = 0;   // side buttons (1.4.2): buttonMap idx 5 / 6
 
 struct MouseButtonTarget { StrId labelId; const char* fieldName; };
 const MouseButtonTarget kMouseButtonTargets[] = {
@@ -245,7 +252,7 @@ int FindMouseButtonTargetIndex(uint8_t ButtonsReport::* field) {
 void LoadMouseEditor() {
     g_mouseSensitivity = 10000; g_mouseDeadzone = 0; g_mouseAntiDeadzone = 0;
     g_mouseAntiDeadzoneY = 0; g_mouseSmoothing = 0; g_mouseInvertY = false; g_mouseCountsPerCm = 0.0f;
-    g_btnLeft = g_btnRight = g_btnMiddle = g_wheelFwd = g_wheelBack = 0;
+    g_btnLeft = g_btnRight = g_btnMiddle = g_wheelFwd = g_wheelBack = g_sideFront = g_sideBack = 0;
     if (!g_msValid) return;
     const HidDeviceMapping* m = FindMapping(g_msVid, g_msPid);
     if (!m) return;
@@ -259,15 +266,16 @@ void LoadMouseEditor() {
     for (uint8_t i = 0; i < m->buttonMapCount; i++) {
         const HidButtonMapEntry& e = m->buttonMap[i];
         int* dst = e.idx == 0 ? &g_btnLeft : e.idx == 1 ? &g_btnRight : e.idx == 2 ? &g_btnMiddle
-                 : e.idx == 3 ? &g_wheelFwd : e.idx == 4 ? &g_wheelBack : nullptr;
+                 : e.idx == 3 ? &g_wheelFwd : e.idx == 4 ? &g_wheelBack
+                 : e.idx == 5 ? &g_sideFront : e.idx == 6 ? &g_sideBack : nullptr;
         if (dst) *dst = FindMouseButtonTargetIndex(e.field);
     }
 }
 
 bool SaveMouseButtonBindings() {
     std::vector<MouseButtonBinding> bindings;
-    const int sel[5] = { g_btnLeft, g_btnRight, g_btnMiddle, g_wheelFwd, g_wheelBack };
-    for (uint8_t i = 0; i < 5; i++) {
+    const int sel[7] = { g_btnLeft, g_btnRight, g_btnMiddle, g_wheelFwd, g_wheelBack, g_sideFront, g_sideBack };
+    for (uint8_t i = 0; i < 7; i++) {
         if (sel[i] < 0 || sel[i] >= kMouseButtonTargetCount) continue;
         if (!kMouseButtonTargets[sel[i]].fieldName) continue;   // "Default"
         MouseButtonBinding b;
@@ -523,24 +531,29 @@ const char* HowToGetDevices() {
 int      g_padView = -1;
 int      g_padWanted = -1;   // --open=pad: opened once the status lists it
 int      s_padCount = 0;
-uint16_t s_padVid[4], s_padPid[4];
-char     s_padIdText[4][12];
-char     s_padName[4][48];
-UiDeviceEntry s_padEntries[4];
+uint16_t s_padVid[8], s_padPid[8];
+char     s_padIdText[8][24];
+char     s_padName[8][48];
+UiDeviceEntry s_padEntries[8];
 
+// Original Xbox 360 controllers (kind "xbox" in the status, 2026-11-28) come first.
 void CollectPadsWin() {
-    s_padCount = consync::ConsolePluggedPads(s_padVid, s_padPid, 4);
+    s_padCount = consync::ConsolePluggedPads(s_padVid, s_padPid, 8);
     for (int n = 0; n < s_padCount; n++) {
-        _snprintf(s_padIdText[n], sizeof(s_padIdText[n]) - 1, "%04X:%04X", s_padVid[n], s_padPid[n]);
+        const bool xbox = IsXboxPadId(s_padVid[n], s_padPid[n]);
+        if (xbox) _snprintf(s_padIdText[n], sizeof(s_padIdText[n]) - 1, "%s", Tr(STR_PAD_TAG_ORIG));
+        else      _snprintf(s_padIdText[n], sizeof(s_padIdText[n]) - 1, "%04X:%04X", s_padVid[n], s_padPid[n]);
         s_padIdText[n][sizeof(s_padIdText[n]) - 1] = '\0';
         const char* nm = Tr(STR_PAD_USB);
-        for (size_t k = 0; k < g_padNames.size(); k++)
+        for (size_t k = 0; !xbox && k < g_padNames.size(); k++)
             if (g_padNames[k].vid == s_padVid[n] && g_padNames[k].pid == s_padPid[n] && g_padNames[k].name[0]) { nm = g_padNames[k].name; break; }
-        _snprintf(s_padName[n], sizeof(s_padName[n]) - 1, "%s", nm);
+        if (xbox) _snprintf(s_padName[n], sizeof(s_padName[n]) - 1, Tr(STR_PAD_XBOX_FMT), (int)(s_padPid[n] - XBOX_PAD_PID_BASE) + 1);
+        else      _snprintf(s_padName[n], sizeof(s_padName[n]) - 1, "%s", nm);
         s_padName[n][sizeof(s_padName[n]) - 1] = '\0';
         s_padEntries[n].name = s_padName[n];
         s_padEntries[n].id = s_padIdText[n];
         s_padEntries[n].active = true;
+        s_padEntries[n].xbox = xbox;
     }
     // Same name twice (two identical pads): number them in the plugin's order.
     for (int a = 0; a < s_padCount; a++) {
@@ -557,6 +570,43 @@ void CollectPadsWin() {
     if (g_padView >= s_padCount) g_padView = -1;   // unplugged: back to the keyboard & mouse page
 }
 
+// Controller page saves (2026-11-28): the buttons with the device's macros, and the
+// macros shown for the chosen game (pm.gameTitle 0 = the device's own).
+static PadMacro s_winDevMacros[PAD_MACROS_MAX_CFG];
+static int      s_winDevMacroCount = 0;
+
+static bool SavePadButtonsWin(const GlossyPadModel& pm, uint16_t vid, uint16_t pid) {
+    static PadMacro macros[PAD_MACROS_MAX_CFG];
+    for (int i = 0; i < pm.macroCount; i++) {
+        macros[i].btn = pm.macros[i].btn;
+        macros[i].stepCount = pm.macros[i].stepCount;
+        macros[i].repeat = pm.macros[i].repeat;
+        for (int s = 0; s < pm.macros[i].stepCount; s++) { macros[i].steps[s].mask = pm.macros[i].steps[s].mask; macros[i].steps[s].ms = pm.macros[i].steps[s].ms; }
+    }
+    const std::string cfg = ModelConfigPath();
+    if (pm.gameTitle == 0) {
+        s_winDevMacroCount = pm.macroCount;
+        for (int i = 0; i < pm.macroCount; i++) s_winDevMacros[i] = macros[i];
+        return ApplyPadButtons(vid, pid, pm.btnIdx, macros, pm.macroCount, cfg.c_str());
+    }
+    return ApplyPadButtons(vid, pid, pm.btnIdx, s_winDevMacros, s_winDevMacroCount, cfg.c_str()) &&
+           ApplyPadMacrosForGame(vid, pid, pm.gameTitle, macros, pm.macroCount, cfg.c_str());
+}
+
+// An Xbox 360 controller plugged into this PC (XInput): held cells, for the page of an original controller.
+static bool ReadPcXboxCells(uint32_t& cells) {
+    for (DWORD i = 0; i < 4; i++) {
+        XINPUT_STATE st;
+        if (XInputGetState(i, &st) != ERROR_SUCCESS) continue;
+        XPad xp;
+        xp.buttons = st.Gamepad.wButtons; xp.lt = st.Gamepad.bLeftTrigger; xp.rt = st.Gamepad.bRightTrigger;
+        xp.lx = st.Gamepad.sThumbLX; xp.ly = st.Gamepad.sThumbLY; xp.rx = st.Gamepad.sThumbRX; xp.ry = st.Gamepad.sThumbRY;
+        cells = XPadCells(xp);
+        return true;
+    }
+    return false;
+}
+
 void DrawPadPageWin(float w, float h) {
     static GlossyPadModel pm;
     static int s_loadedFor = -2;
@@ -570,10 +620,21 @@ void DrawPadPageWin(float w, float h) {
 
     // (Re)load: another pad, a pull from the console, or no entry written by the plugin yet.
     static double s_lastLoad = 0.0;
-    if (vid != s_loadedVid || pid != s_loadedPid || s_loadedGen != g_cfgGen ||
-        (!(pm.hasEntry && pm.hasAxes) && now - s_lastLoad > 1.0)) {
+    static bool s_keepGame = false;
+    const bool isXbox = IsXboxPadId(vid, pid);
+    if ((vid != s_loadedVid || pid != s_loadedPid) && !s_keepGame) { pm.gameTitle = 0; pm.gameLabel = 0; }
+    if (vid != s_loadedVid || pid != s_loadedPid || s_loadedGen != g_cfgGen || s_keepGame ||
+        (!isXbox && !(pm.hasEntry && pm.hasAxes) && now - s_lastLoad > 1.0)) {
+        s_keepGame = false;
         static PadConfig pc;   // 8 KB: not on the stack
         ReadPadConfig(vid, pid, pc, ModelConfigPath().c_str());
+        s_winDevMacroCount = pc.macroCount;
+        for (int i = 0; i < pc.macroCount; i++) s_winDevMacros[i] = pc.macros[i];
+        if (pm.gameTitle != 0) {
+            int n = 0;
+            ReadPadMacrosForGame(vid, pid, pm.gameTitle, pc.macros, &n, ModelConfigPath().c_str());
+            pc.macroCount = n;
+        }
         pm.hasEntry = pc.hasEntry; pm.hasAxes = pc.hasAxes;
         for (int i = 0; i < PAD_CELLS; i++) pm.btnIdx[i] = pc.btnIdx[i];
         pm.invertRY = pc.invertRY;
@@ -582,10 +643,19 @@ void DrawPadPageWin(float w, float h) {
         for (int i = 0; i < pc.macroCount; i++) {
             pm.macros[i].btn = pc.macros[i].btn;
             pm.macros[i].stepCount = pc.macros[i].stepCount;
+            pm.macros[i].repeat = pc.macros[i].repeat;
             for (int s = 0; s < pc.macros[i].stepCount; s++) { pm.macros[i].steps[s].mask = pc.macros[i].steps[s].mask; pm.macros[i].steps[s].ms = pc.macros[i].steps[s].ms; }
         }
         pm.captureCell = -1; pm.wizard = false;
-        if (vid != s_loadedVid || pid != s_loadedPid) { pm.editMacro = -1; pm.recording = pm.testing = pm.capTrigger = false; }
+        if (vid != s_loadedVid || pid != s_loadedPid) {
+            pm.editMacro = -1; pm.recording = pm.testing = pm.capTrigger = false;
+            static bool s_firstTimeShown = false;
+            const std::string seen = plat::DataDir() + "pad_tutorial_seen.txt";
+            if (isXbox && !s_firstTimeShown && GetFileAttributesA(seen.c_str()) == INVALID_FILE_ATTRIBUTES) {
+                s_firstTimeShown = true;
+                pm.showFirstTime = true;
+            }
+        }
         s_loadedVid = vid; s_loadedPid = pid; s_loadedFor = g_padView; s_loadedGen = g_cfgGen;
         s_lastLoad = now;
     }
@@ -593,26 +663,53 @@ void DrawPadPageWin(float w, float h) {
     pm.hasKeyboard = pm.hasMouse = true;   // both pills lead back to the keyboard & mouse page
     pm.pluginAlive = consync::State() == consync::LINK_CONNECTED;
     pm.appVersion = kWinAppVersion;
-    // Live buttons: the same controller plugged into this PC.
-    PcPadRaw raw;
-    const bool live = ReadPcPad(raw) && raw.vid == vid && raw.pid == pid;
-    pm.hasLive = live;
-    pm.liveMask = live ? raw.buttons : 0;
+    pm.isXbox = isXbox;
+    pm.xboxSlot = isXbox ? (int)(pid - XBOX_PAD_PID_BASE) : 0;
+    pm.playersMerged = consync::ConsolePlayersMerged() ? 1 : 0;
+    if (isXbox) {   // live buttons: an Xbox 360 controller plugged into this PC
+        uint32_t cells = 0;
+        pm.hasLive = ReadPcXboxCells(cells);
+        pm.liveMask = cells;
+    } else {        // live buttons: the same controller plugged into this PC
+        PcPadRaw raw;
+        const bool live = ReadPcPad(raw) && raw.vid == vid && raw.pid == pid;
+        pm.hasLive = live;
+        pm.liveMask = live ? raw.buttons : 0;
+    }
 
     DrawUiGlossyPad(pm, g_tab, w, h);
 
     // Saved on the PC 1 s after the last change (one write per burst); Send takes it to the console.
     if (pm.reqSaveButtons) { pm.reqSaveButtons = false; s_saveButtonsAt = now; }
     if (pm.reqSaveStick)   { pm.reqSaveStick = false;   s_saveStickAt = now; }
+    if (pm.reqGameNext) {   // next known game; what is pending is saved first
+        pm.reqGameNext = false;
+        if (s_saveButtonsAt > 0.0) { s_saveButtonsAt = -1.0; SavedToast(SavePadButtonsWin(pm, vid, pid)); ModelOwnWriteDone(); }
+        const std::vector<uint32_t> games = ListKnownTitleIds(plat::WorkFile("known_titles.txt").c_str());
+        int at = -1;
+        for (int i = 0; i < (int)games.size(); i++) if (games[i] == pm.gameTitle) at = i;
+        if (pm.gameTitle == 0) pm.gameTitle = games.empty() ? 0 : games[0];
+        else pm.gameTitle = (at >= 0 && at + 1 < (int)games.size()) ? games[at + 1] : 0;
+        static char s_gameLabel[24];
+        _snprintf(s_gameLabel, sizeof(s_gameLabel) - 1, "%08X", (unsigned int)pm.gameTitle);
+        s_gameLabel[sizeof(s_gameLabel) - 1] = '\0';
+        pm.gameLabel = pm.gameTitle ? s_gameLabel : 0;
+        s_keepGame = true;   // re-read that game's macros next frame
+    }
+    if (pm.reqPlayersMerged) {   // a console setting: changed in game (Scroll Lock) or in the console Studio
+        pm.reqPlayersMerged = 0;
+        plat::Toast("%s", L4("Joueurs : Scroll Lock en jeu, ou le Studio de la console.",
+                             "Players: Scroll Lock in game, or the console Studio.",
+                             "Jugadores: Bloq Despl en el juego, o el Studio de la consola.",
+                             "Jogadores: Scroll Lock no jogo, ou o Studio do console."));
+    }
+    if (pm.reqFirstTimeSeen) {
+        pm.reqFirstTimeSeen = false;
+        plat::WriteWholeFile(plat::DataDir() + "pad_tutorial_seen.txt", "");
+    }
     if (s_saveButtonsAt > 0.0 && now - s_saveButtonsAt > 1.0) {
         s_saveButtonsAt = -1.0;
-        static PadMacro macros[PAD_MACROS_MAX_CFG];
-        for (int i = 0; i < pm.macroCount; i++) {
-            macros[i].btn = pm.macros[i].btn;
-            macros[i].stepCount = pm.macros[i].stepCount;
-            for (int s = 0; s < pm.macros[i].stepCount; s++) { macros[i].steps[s].mask = pm.macros[i].steps[s].mask; macros[i].steps[s].ms = pm.macros[i].steps[s].ms; }
-        }
-        const bool ok = ApplyPadButtons(vid, pid, pm.btnIdx, macros, pm.macroCount, ModelConfigPath().c_str());
+        const bool ok = SavePadButtonsWin(pm, vid, pid);
         ModelOwnWriteDone();
         s_loadedGen = g_cfgGen;   // our own write: keep the wizard / editor state
         plat::Log("pad %04X:%04X buttons %s", vid, pid, ok ? "saved" : "NOT saved");
@@ -710,6 +807,7 @@ void DrawMappingPage(float w, float h) {
     s_model.buttonTargetCount = (int)s_targets.size();
     s_model.btnLeft = &g_btnLeft; s_model.btnRight = &g_btnRight; s_model.btnMiddle = &g_btnMiddle;
     s_model.wheelForward = &g_wheelFwd; s_model.wheelBackward = &g_wheelBack;
+    s_model.sideFront = &g_sideFront; s_model.sideBack = &g_sideBack;
     s_model.buttonTargetBadge = kMouseButtonTargetBadge;
     s_model.appVersion = kWinAppVersion;
     s_model.hasSavedDefault = HasConfigDefault(plat::WorkFile("X360Remap_default.json").c_str());
@@ -860,6 +958,8 @@ int   g_profSensitivity = 10000, g_profDeadzone = 0, g_profAntiDeadzone = 0, g_p
 int   g_profAntiDeadzoneY = 0, g_profSmoothing = 0, g_profCurveType = 0;
 bool  g_profInvertY = false;
 float g_profCurveExp = 1.5f;
+int   g_profGimxMode = 0, g_profGimxBuffer = 2;   // GIMX method of the edited game (1.4.2)
+float g_profGimxDz = 20.0f, g_profGimxMultX = 4.0f, g_profGimxMultY = 4.0f, g_profGimxExp = 0.85f, g_profGimxFilter = 0.5f;
 
 const char* ProfileName(uint32_t tid) {
     for (size_t i = 0; i < g_profiles.size(); i++)
@@ -882,12 +982,16 @@ void LoadProfileIntoEditor(const MouseProfileInfo& p) {
     g_profSmoothing = (p.smoothingMs >= 0) ? p.smoothingMs : g_mouseSmoothing;
     if (p.curveType == CURVE_EXPONENTIAL) { g_profCurveType = 1; g_profCurveExp = p.curveExponent; }
     else g_profCurveType = 0;
+    GimxEditorValues(&p, &g_profGimxMode, &g_profGimxDz, &g_profGimxMultX, &g_profGimxMultY,
+                     &g_profGimxExp, &g_profGimxFilter, &g_profGimxBuffer);
 }
 
 void ResetProfileEditor() {
     g_profSensitivity = g_mouseSensitivity; g_profInvertY = g_mouseInvertY; g_profDeadzone = g_mouseDeadzone;
     g_profAntiDeadzone = g_mouseAntiDeadzone; g_profStickLayout = 0; g_profAntiDeadzoneY = g_mouseAntiDeadzoneY;
     g_profSmoothing = g_mouseSmoothing; g_profCurveType = 0; g_profCurveExp = 1.5f;
+    GimxEditorValues(nullptr, &g_profGimxMode, &g_profGimxDz, &g_profGimxMultX, &g_profGimxMultY,
+                     &g_profGimxExp, &g_profGimxFilter, &g_profGimxBuffer);
 }
 
 void LoadEditorForSelection() {
@@ -1045,6 +1149,8 @@ void DrawGamesPage(float w, float h) {
     gm.sensitivity = &g_profSensitivity; gm.deadzone = &g_profDeadzone; gm.antiDeadzone = &g_profAntiDeadzone;
     gm.stickLayout = &g_profStickLayout; gm.antiDeadzoneY = &g_profAntiDeadzoneY; gm.smoothing = &g_profSmoothing;
     gm.invertY = &g_profInvertY; gm.curveType = &g_profCurveType; gm.curveExp = &g_profCurveExp;
+    gm.gimxMode = &g_profGimxMode; gm.gimxDz = &g_profGimxDz; gm.gimxMultX = &g_profGimxMultX; gm.gimxMultY = &g_profGimxMultY;
+    gm.gimxExp = &g_profGimxExp; gm.gimxFilter = &g_profGimxFilter; gm.gimxBuffer = &g_profGimxBuffer;
     gm.bigCover = (selected >= 0 && g_bigTid == g_selectedTid) ? (ImTextureID)g_bigCover : 0;
     gm.bigW = g_bigW; gm.bigH = g_bigH;
     gm.nameEditing = false;
@@ -1112,9 +1218,13 @@ void DrawGamesPage(float w, float h) {
             char name[32];
             _snprintf(name, sizeof(name) - 1, "%s", renamed ? s_nameBuf : e.name.c_str()); name[sizeof(name) - 1] = 0;
             const uint8_t curveType = (g_profCurveType == 1) ? CURVE_EXPONENTIAL : CURVE_LINEAR;
-            const bool ok = ApplyMouseProfileFull(g_msVid, g_msPid, e.tid, g_profSensitivity, g_profInvertY, g_profDeadzone,
-                                                  curveType, g_profCurveExp, name, g_profAntiDeadzone,
-                                                  ModelConfigPath().c_str(), g_profStickLayout, g_profAntiDeadzoneY, g_profSmoothing);
+            bool ok = ApplyMouseProfileFull(g_msVid, g_msPid, e.tid, g_profSensitivity, g_profInvertY, g_profDeadzone,
+                                            curveType, g_profCurveExp, name, g_profAntiDeadzone,
+                                            ModelConfigPath().c_str(), g_profStickLayout, g_profAntiDeadzoneY, g_profSmoothing);
+            if (ok && g_profGimxMode != GIMX_MODE_INHERIT)
+                ok = ApplyMouseProfileGimx(g_msVid, g_msPid, e.tid, g_profGimxMode, g_profGimxDz, g_profGimxMultX,
+                                           g_profGimxMultY, g_profGimxExp, g_profGimxFilter, g_profGimxBuffer,
+                                           ModelConfigPath().c_str());
             ModelOwnWriteDone();
             plat::Log(ok ? "profile %08X saved (%s)" : "FAILED to save profile %08X (%s)", (unsigned)e.tid, name);
             if (!ok || gm.reqSaveExplicit || renamed) SavedToast(ok);
@@ -1176,7 +1286,13 @@ void ModelRefreshGames() { g_gamesDirty = true; }
 
 int  ModelActiveTab() { return g_tab; }
 void ModelOpenPad(int index) { g_padWanted = index; }
-void ModelSetTab(int tab) { if (tab >= 0 && tab <= 4) g_tab = tab; }
+static std::string g_reportDemo;   // --open=report-demo: the console problem report page, for screenshots
+void ModelDemoReport(const char* line) { g_reportDemo = line; }
+static int g_quitDemo = 0;   // --open=quit-demo (1: header with the Quit button) / quit-ask-demo (2: the question)
+void ModelDemoQuit(int stage) { g_quitDemo = stage; UiGlossySetQuitButton(true); }
+static bool g_howToDemo = false;   // --open=howto-console0..4
+void ModelDemoHowTo(int topic) { g_howToDemo = true; UiGlossyHowToTopic(topic); g_tab = 3; }
+void ModelSetTab(int tab) { if (tab >= 0 && tab <= 5) g_tab = tab; }
 void ModelSelectGame(uint32_t titleId) { g_selectedTid = titleId; g_gamesDirty = true; }
 void ModelSkipSplash() { g_skipSplash = true; }
 
@@ -1381,6 +1497,7 @@ static void DrawOverlayPage(float w, float h) {
     if (!s_tex || !OverlaySameLook(s_shown, s_set)) {
         static std::vector<unsigned char> s_pixels;
         s_pixels.resize((size_t)OVPV_W * OVPV_H * 4);
+        OverlayPreviewSetFrench(GetLanguage() == LANG_FR);
         OverlayPreviewRender(s_set, &s_pixels[0], OVPV_W * 4, PackOverlayTexel);
         ModelReleaseTexture(s_tex);
         s_tex = ModelCreateTexture(&s_pixels[0], OVPV_W, OVPV_H);
@@ -1445,8 +1562,19 @@ void ModelDrawPages(float w, float h) {
         return;
     }
 
-    // Same five tabs, in the same order, as the header the console Studio draws (ui_glossy.cpp).
-    if (g_tab == 4) {
+    // Same five tabs, in the same order, as the header the console Studio draws (ui_glossy.cpp),
+    // plus the Windows-only Direct aim page (Xenia, stage 2).
+    UiGlossySetExtraTab(L4("Visée directe", "Direct aim", "Apuntado directo", "Mira direta"));
+    AimPageTick();   // the pad profile follows key changes made on any page while playing
+    if (g_quitDemo == 2) {
+        if (DrawUiGlossyConfirm(Tr(STR_QUIT_T), Tr(STR_QUIT_TEXT), Tr(STR_QUIT), Tr(STR_QUIT_STAY), w, h) != 0) g_quitDemo = 1;
+    } else if (!g_reportDemo.empty()) {
+        if (DrawUiGlossyReport(g_reportDemo.c_str(), w, h) != 0) g_reportDemo.clear();
+    } else if (WelcomeActive()) {
+        DrawWelcomeWin(w, h);   // "where do you want to play?" until chosen (welcome_win.cpp)
+    } else if (g_tab == 5) {
+        DrawAimPageWin(w, h, g_tab);
+    } else if (g_tab == 4) {
         GlossySupportModel sm;
         sm.version = kWinAppVersion;
         sm.pluginAlive = consync::State() == consync::LINK_CONNECTED;
@@ -1456,6 +1584,8 @@ void ModelDrawPages(float w, float h) {
         sm.githubUrl = IsLinkIntact(kGithubUrl, kGithubUrlHash) ? kGithubUrl : nullptr;
         sm.youtubeUrl = nullptr;
         DrawUiGlossySupport(sm, g_tab, w, h);
+    } else if (g_tab == 3 && g_howToDemo) {
+        DrawUiGlossyHowTo(g_tab, w, h);
     } else if (g_tab == 3) {
         DrawGuidePageWin(w, h, g_tab);   // two paged tutorials (guide_win.cpp)
     } else if (g_tab == 2) {

@@ -5,6 +5,8 @@ VisualStudioVersion = 16.0.31205.134
 MinimumVisualStudioVersion = 10.0.40219.1
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "X360RemapWindows", "X360RemapWindows.vcxproj", "{4B8E2D17-93A6-4F0C-B1D5-6E7A2C9F3B48}"
 EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "XInputPad", "..\..\xenia-camera-finder\xinput_pad\XInputPad.vcxproj", "{97CB6853-92A9-4059-B190-54F907891464}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|x64 = Debug|x64
@@ -15,6 +17,10 @@ Global
 		{4B8E2D17-93A6-4F0C-B1D5-6E7A2C9F3B48}.Debug|x64.Build.0 = Debug|x64
 		{4B8E2D17-93A6-4F0C-B1D5-6E7A2C9F3B48}.Release|x64.ActiveCfg = Release|x64
 		{4B8E2D17-93A6-4F0C-B1D5-6E7A2C9F3B48}.Release|x64.Build.0 = Release|x64
+		{97CB6853-92A9-4059-B190-54F907891464}.Debug|x64.ActiveCfg = Debug|x64
+		{97CB6853-92A9-4059-B190-54F907891464}.Debug|x64.Build.0 = Debug|x64
+		{97CB6853-92A9-4059-B190-54F907891464}.Release|x64.ActiveCfg = Release|x64
+		{97CB6853-92A9-4059-B190-54F907891464}.Release|x64.Build.0 = Release|x64
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE

@@ -93,7 +93,7 @@
            third_party\imgui\shaders\README.md et PROJECT_NOTES.md) - les
            shaders ImGui sont desormais precompiles hors ligne, plus besoin
            de d3dx9.lib du tout. -->
-      <AdditionalDependencies>d3d9.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>d3d9.lib;xnet.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <OptimizeReferences>true</OptimizeReferences>
       <EnableCOMDATFolding>true</EnableCOMDATFolding>
@@ -133,6 +133,7 @@
     <ClInclude Include="image_data_manette.h" />
     <ClInclude Include="image_data_souris.h" />
     <ClInclude Include="image_data_qrcode.h" />
+    <ClInclude Include="image_data_preview.h" />
     <ClInclude Include="..\X360Remap\mapping.h" />
     <ClInclude Include="..\X360Remap\mapping_assistant.h" />
     <ClInclude Include="..\X360Remap\known_titles.h" />
@@ -190,6 +191,7 @@
     <ClCompile Include="image_data_manette.cpp" />
     <ClCompile Include="image_data_souris.cpp" />
     <ClCompile Include="image_data_qrcode.cpp" />
+    <ClCompile Include="image_data_preview.cpp" />
     <ClCompile Include="third_party\imgui\imgui_impl_dx9_xenon.cpp" />
     <!-- Coeur Dear ImGui v1.72b (retrograde depuis v1.90.9 le 2026-08-01,
          voir ARCHITECTURE.md "Rendu : Dear ImGui" et
@@ -240,6 +242,8 @@
     <ClCompile Include="..\XexUtils\src\Input.cpp">
       <ObjectFileName>$(IntDir)XexUtils_Input.obj</ObjectFileName>
     </ClCompile>
+    <ClCompile Include="report_send.cpp" />
+    <ClCompile Include="live_input_read.cpp" />
     <ClCompile Include="..\XexUtils\src\Xam.cpp">
       <ObjectFileName>$(IntDir)XexUtils_Xam.obj</ObjectFileName>
     </ClCompile>

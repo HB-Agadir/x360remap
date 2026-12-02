@@ -6,7 +6,7 @@ controller, and an on-console app lets you set everything up.
 
 A fork of [hiddriver360](https://github.com/EinTim23/hiddriver360) by EinTim23.
 
-![X360Remap](X360_Remap_cover.jpg)
+![X360Remap](docs/media/banner.webp)
 
 ---
 
@@ -24,37 +24,48 @@ A fork of [hiddriver360](https://github.com/EinTim23/hiddriver360) by EinTim23.
 
 ---
 
-## What's in 1.4.1 (preview)
+## What's in 1.4.2 (preview)
 
-- **Keyboard and mouse are always player 1**, whatever the plug order. The
-  Xbox sign-in window now answers them. **Scroll Lock** merges controller and
-  keyboard/mouse into one player when you want.
-- **Much more stable USB:** no more restart of the whole USB system at boot.
-  Optional per-port restart for the Slim's front ports (the Wi-Fi card is not
-  touched).
-- **In-game display:** FPS and temperatures, input help over the game.
-- **Controller page and combo macros**, **12 more direct aim games**, and the
-  **Windows Studio** (install wizard, live device status, camera finder).
+- **Works on a fresh install, on any drive:** hard drive, external drive or USB
+  stick, any folder. Start the Studio from Aurora or straight from the file
+  browser. Mouse and keyboard work in the Studio on every console.
+- **Front USB ports without replug, by default** (Slim): devices plugged in at
+  power-on come back by themselves about 40 s after boot.
+- **In-game display without flicker** (drawn by the GPU), and console info your
+  way: pick the items, row or column, any corner.
+- **Controllers:** original Xbox 360 and USB controllers, turbo and macros per
+  game, players separate or merged. The whole Studio works with a controller.
+- **Every remap asks first** (Confirm / Cancel), and a **Send a report** button
+  on the console and in the Windows Studio (nothing sent without your OK).
+- **How it works rebuilt** in 5 topics, game profiles explained, new animated
+  Xbox 360 style look.
 
-Full notes: [docs/RELEASE_1.4.1-pre.md](docs/RELEASE_1.4.1-pre.md) ·
-History: [CHANGELOG.md](CHANGELOG.md) · What's next: [ROADMAP.md](ROADMAP.md)
+Full notes: [docs/RELEASE_1.4.2-pre.md](docs/RELEASE_1.4.2-pre.md) ·
+Previous: [docs/RELEASE_1.4.1-pre.md](docs/RELEASE_1.4.1-pre.md) ·
+What's next: [ROADMAP.md](ROADMAP.md)
+
+| | |
+|---|---|
+| ![Keyboard & mouse](docs/media/studio_keyboard_mouse.webp) | ![Game profiles](docs/media/studio_game_profiles.webp) |
+| ![Controller](docs/media/studio_controller.webp) | ![In-game display](docs/media/studio_ingame_display.webp) |
+| ![Console info options](docs/media/studio_console_info_options.webp) | ![How it works](docs/media/studio_how_it_works.png) |
 
 ---
 
 ## Install
 
-Download `X360Remap_1.4.1-pre_console.zip` from the
+Download `X360Remap_1.4.2-pre_console.zip` from the
 [releases](https://github.com/HB-Agadir/X360Remap/releases). It contains:
 
 ```
-X360Remap.xex                       -> the plugin, copy to HDD:\
-X360RemapStudio\X360RemapStudio.xex -> the app, copy the folder to HDD:\
-optional\Slim_front_USB_ports\      -> Slim only: front USB ports without replug
+X360Remap.xex                       -> the plugin
+X360RemapStudio\X360RemapStudio.xex -> the app (keep it in its folder)
 X360Remap_Guide.html                -> the guide, in English and Arabic
 ```
 
-1. Copy `X360Remap.xex` to `HDD:\X360Remap.xex` and the `X360RemapStudio`
-   folder to `HDD:\X360RemapStudio\`.
+1. Copy `X360Remap.xex` and the `X360RemapStudio` folder to your console:
+   hard drive or USB stick, in any folder (for example `HDD:\X360Remap.xex`
+   and `HDD:\X360RemapStudio\`).
 2. In `launch.ini`, load the plugin **and xbdm**, and remove hiddriver360 if
    present, for example:
    ```
@@ -62,11 +73,12 @@ X360Remap_Guide.html                -> the guide, in English and Arabic
    plugin2 = Hdd:\X360Remap.xex
    ```
    (Keep the paths your own setup already uses for xbdm.)
-3. Add `HDD:\X360RemapStudio\X360RemapStudio.xex` to Aurora.
-4. Reboot the console. A keyboard or mouse plugged in at power-on must be
-   replugged once Aurora is on screen.
+3. Start the Studio from Aurora, or straight from the file browser.
+4. Reboot the console. On the front ports of a Slim, devices plugged in at
+   power-on come back by themselves after about 40 s; on other ports, replug
+   them once Aurora is on screen.
 
-Easier: the Windows Studio (`X360RemapStudio-1.4.1-pre-win64.zip`) does the
+Easier: the Windows Studio (`X360RemapStudio-1.4.2-pre-win64.zip`) does the
 whole install from your PC (*File > Install X360Remap on the console*).
 
 Both files are required. With the plugin alone, default controls work but the

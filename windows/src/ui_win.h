@@ -15,3 +15,9 @@ void UiWinDraw(float canvasW, float canvasH, void* hwnd);
 // "game" (direct aim of the game), "logs", "advanced", "shortcuts".
 // Used by the --open= command line option (screenshots, documentation).
 void UiWinOpenDialog(const char* name);
+
+// The "Find the camera" dialog for this game (Direct aim page: Xenia games need not be
+// in the console library).
+#include <stdint.h>
+#include <string>
+void UiWinOpenCamFinder(uint32_t titleId, const std::string& name);

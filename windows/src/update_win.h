@@ -23,3 +23,5 @@ bool ParseNewestRelease(const std::string& json, bool includePreviews, ReleaseIn
 
 // HTTPS GET (redirects followed), whole body in memory.
 bool HttpGet(const std::string& url, std::string& body, std::string& err);
+// POST of a plain text body over HTTPS (problem report, 2026-12-01). true = HTTP 200.
+bool HttpPostText(const std::string& url, const std::string& body, std::string& err);

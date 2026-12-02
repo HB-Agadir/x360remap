@@ -27,11 +27,22 @@ static bool SettingsRoundTrip(const char* path) {
     a.colorOn = 0x123456; a.colorOff = 0x654321; a.keysX = 400; a.keysY = 300; a.infoX = 500; a.infoY = 290;
     a.infoAlways = true; a.style = 0; a.showKeys = false; a.showInfo = false; a.showPad = true; a.showStats = false;
     a.infoSecs = 8; a.hotkey = 0xE0;
+    a.statsItems = HUD_ST_CLOCK | HUD_ST_USB | HUD_ST_NET; a.statsVertical = true; a.statsCorner = HUD_CORNER_BL;
+    a.drawMode = 2;   // 2026-11-21: a Studio save dropped the draw_mode line
     if (!OverlaySave(path, a) || !OverlayLoad(path, b)) return false;
     return a.colorOn == b.colorOn && a.colorOff == b.colorOff && a.keysX == b.keysX && a.keysY == b.keysY &&
            a.infoX == b.infoX && a.infoY == b.infoY && a.infoAlways == b.infoAlways && a.style == b.style &&
            a.showKeys == b.showKeys && a.showInfo == b.showInfo && a.showPad == b.showPad &&
-           a.showStats == b.showStats && a.infoSecs == b.infoSecs && a.hotkey == b.hotkey;
+           a.showStats == b.showStats && a.infoSecs == b.infoSecs && a.hotkey == b.hotkey &&
+           a.statsItems == b.statsItems && a.statsVertical == b.statsVertical && a.statsCorner == b.statsCorner &&
+           a.drawMode == b.drawMode;
+}
+
+// A file from before stats_items / draw_mode: the old info line, drawn by the CPU.
+static bool OldFileDefaults() {
+    OverlaySettings s;
+    OverlayParseText("color_on FFE020\r\nshow_stats 1\r\n", s);
+    return s.statsItems == HUD_ST_DEFAULT && !s.statsVertical && s.statsCorner == HUD_CORNER_TR && s.drawMode == 0;
 }
 
 int main(int argc, char** argv) {
@@ -41,6 +52,7 @@ int main(int argc, char** argv) {
         sprintf(settingsPath, "%s.settings.txt", argv[1]);
         if (!SettingsRoundTrip(settingsPath)) { printf("settings round trip: FAIL\n"); return 4; }
         printf("settings round trip: ok\n");
+        if (!OldFileDefaults()) { printf("old file defaults: FAIL\n"); return 4; }
     }
     OverlaySettings s;
     s.showKeys = strcmp(argv[2], "keys") == 0;

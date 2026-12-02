@@ -130,7 +130,8 @@ extern const char* const kPadFieldNames[PAD_CELLS];
 // One step of a macro: the cells held (bit i = cell i of kPadFieldNames) for ms
 // milliseconds (16..5000), 0 = as long as the trigger stays held; mask 0 = pause.
 struct PadStep { unsigned mask; int ms; };
-struct PadMacro { int btn; int stepCount; PadStep steps[PAD_STEPS_MAX_CFG]; };   // btn = trigger idx
+// repeat (2026-11-28, added last): turbo, the steps play again while the trigger is held.
+struct PadMacro { int btn; int stepCount; PadStep steps[PAD_STEPS_MAX_CFG]; bool repeat; };   // btn = trigger idx
 struct PadConfig {
     bool hasEntry, hasAxes;
     int  btnIdx[PAD_CELLS];   // -1 = no button
@@ -143,6 +144,15 @@ bool ReadPadConfig(uint16_t vid, uint16_t pid, PadConfig& out, const char* confi
 // Macro idx are removed from "buttons" here (the plugin does not do it).
 bool ApplyPadButtons(uint16_t vid, uint16_t pid, const int btnIdx[PAD_CELLS], const PadMacro* macros, int macroCount);
 bool ApplyPadButtons(uint16_t vid, uint16_t pid, const int btnIdx[PAD_CELLS], const PadMacro* macros, int macroCount, const char* configPath);
+// Original Xbox 360 controllers (2026-11-28, vid 0 pid 3601..3604, IsXboxPadId): btn and
+// btnIdx are cell indexes; ReadPadConfig gives the original buttons (cell i <- i) where
+// nothing is set, ApplyPadButtons creates the entry and needs no axes.
+// Per-game macros: titleId 0 = the device's macros, else the profile's (none = the
+// device's apply in that game). Read returns false when the device has no entry.
+bool ReadPadMacrosForGame(uint16_t vid, uint16_t pid, uint32_t titleId, PadMacro* out, int* count);
+bool ReadPadMacrosForGame(uint16_t vid, uint16_t pid, uint32_t titleId, PadMacro* out, int* count, const char* configPath);
+bool ApplyPadMacrosForGame(uint16_t vid, uint16_t pid, uint32_t titleId, const PadMacro* macros, int count);
+bool ApplyPadMacrosForGame(uint16_t vid, uint16_t pid, uint32_t titleId, const PadMacro* macros, int count, const char* configPath);
 bool ApplyPadStick(uint16_t vid, uint16_t pid, bool invertRY, int deadzone);
 bool ApplyPadStick(uint16_t vid, uint16_t pid, bool invertRY, int deadzone, const char* configPath);
 
@@ -182,6 +192,10 @@ struct MouseProfileInfo {
     int8_t  stickLayout;    // StickLayout (mapping.h), 0 = standard
     int32_t antiDeadzoneY;  // -1 = herite, 0 = identique a l'horizontal (2026-09-26)
     int32_t smoothingMs;    // -1 = herite
+    // GIMX method (1.4.2), see HidDeviceProfile: mode GIMX_MODE_*, values used in GIMX_MODE_ON.
+    int8_t  gimxMode;
+    float   gimxDeadZone, gimxMultX, gimxMultY, gimxExponent, gimxFilter;
+    int32_t gimxBuffer;
 };
 
 // Liste les profils deja enregistres pour ce device, tels quels (sentinelles
@@ -226,6 +240,16 @@ bool ApplyMouseProfileFull(uint16_t vid, uint16_t pid, uint32_t titleId,
                             const char* gameName, int32_t antiDeadzone,
                             const char* configPath, int stickLayout = -2,
                             int32_t antiDeadzoneY = -2, int32_t smoothingMs = -2);
+
+// GIMX values for the profile editor (1.4.2): the profile's own when it is in GIMX mode,
+// else the starting values a game gets when switched to GIMX. p == nullptr = new profile.
+void GimxEditorValues(const MouseProfileInfo* p, int* mode, float* dz, float* mx, float* my,
+                      float* ex, float* fi, int* buf);
+
+// GIMX settings of an existing game profile (1.4.2): call after ApplyMouseProfileFull.
+bool ApplyMouseProfileGimx(uint16_t vid, uint16_t pid, uint32_t titleId, int mode,
+                           float deadZone, float multX, float multY, float exponent,
+                           float filter, int32_t buffer, const char* configPath = nullptr);   // nullptr = HDD:\X360Remap.json
 
 // Supprime le profil de ce titleId pour ce device (le jeu retombe sur les
 // reglages globaux du device). false si le device ou le profil n'existe pas.

@@ -45,6 +45,7 @@ struct UiDeviceEntry {
     const char* name;   // "Logitech G213", ou libelle par defaut
     const char* id;     // "0461:3F41"
     bool        active; // le plugin recoit-il des donnees de ce peripherique
+    bool        xbox;   // original Xbox 360 controller (Guide badge in the list)
 };
 
 // Une case de la grille des assignations.
@@ -154,6 +155,8 @@ struct UiMappingModel {
     int* btnMiddle;
     int* wheelForward;
     int* wheelBackward;
+    int* sideFront;     // side buttons (1.4.2): buttonMap idx 5 and 6, see MouseIdxToBit in the plugin
+    int* sideBack;
 
     // Page "glossy" (ui_glossy.cpp, 2026-09-24) : pour chaque cible de
     // buttonTargets[], l'image de badge a afficher (valeur GlossyAssetId, -1 =

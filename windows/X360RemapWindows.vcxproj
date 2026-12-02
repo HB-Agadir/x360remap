@@ -53,7 +53,7 @@
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
-      <AdditionalDependencies>d3d11.lib;dxgi.lib;user32.lib;gdi32.lib;shell32.lib;comdlg32.lib;ole32.lib;ws2_32.lib;iphlpapi.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>d3d11.lib;dxgi.lib;user32.lib;gdi32.lib;shell32.lib;comdlg32.lib;ole32.lib;ws2_32.lib;iphlpapi.lib;winmm.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <!-- Only the .pdb file name in the exe, not the build folder (user name). -->
       <AdditionalOptions>/PDBALTPATH:%_PDB% %(AdditionalOptions)</AdditionalOptions>
@@ -82,12 +82,22 @@
     <ClCompile Include="..\X360Remap\known_controllers_db.cpp" />
     <ClCompile Include="src\game_tools_win.cpp" />
     <ClCompile Include="src\camfinder_win.cpp" />
+    <ClCompile Include="src\xenia_games_win.cpp" />
+    <ClCompile Include="src\xenia_pad_win.cpp" />
+    <ClCompile Include="src\xenia_play_win.cpp" />
+    <ClCompile Include="src\aim_page_win.cpp" />
+    <ClCompile Include="src\welcome_win.cpp" />
+    <ClCompile Include="src\studio_flow_win.cpp" />
+    <ClCompile Include="src\pad_profile_win.cpp" />
+    <ClCompile Include="src\ui_kit_win.cpp" />
     <!-- Xenia Camera Finder, shared with its own command line (sibling repository) -->
     <ClCompile Include="..\..\xenia-camera-finder\src\finder.cpp" />
     <ClCompile Include="..\..\xenia-camera-finder\src\session.cpp" />
     <ClCompile Include="..\..\xenia-camera-finder\src\xenia_process.cpp" />
     <ClCompile Include="..\..\xenia-camera-finder\src\input_screen.cpp" />
     <ClCompile Include="..\..\xenia-camera-finder\src\overlay.cpp" />
+    <ClCompile Include="..\..\xenia-camera-finder\src\play.cpp" />
+    <ClCompile Include="..\..\xenia-camera-finder\src\play_settings.cpp" />
     <ClCompile Include="src\ui_win.cpp" />
     <ClCompile Include="third_party\imgui\backends\imgui_impl_win32.cpp" />
     <ClCompile Include="third_party\imgui\backends\imgui_impl_dx11.cpp" />
@@ -111,6 +121,7 @@
     <ClCompile Include="..\application\third_party\imgui\imgui_widgets.cpp" />
     <!-- Shared with the plugin: the settings engine, as is -->
     <ClCompile Include="..\X360Remap\mapping.cpp" />
+    <ClCompile Include="..\X360Remap\xbox_pad.cpp" />
     <ClCompile Include="..\X360Remap\mapping_assistant.cpp" />
     <ClCompile Include="..\X360Remap\mouse_calibration.cpp" />
     <ClCompile Include="..\X360Remap\known_titles.cpp" />
@@ -120,6 +131,14 @@
   </ItemGroup>
   <ItemGroup>
     <ResourceCompile Include="assets\X360RemapWindows.rc" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- The X360Remap pad (xinput1_4.dll) is embedded by the .rc: built first, not linked. -->
+    <ProjectReference Include="..\..\xenia-camera-finder\xinput_pad\XInputPad.vcxproj">
+      <Project>{97CB6853-92A9-4059-B190-54F907891464}</Project>
+      <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
+      <LinkLibraryDependencies>false</LinkLibraryDependencies>
+    </ProjectReference>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="src\platform_win.h" />
@@ -132,6 +151,14 @@
     <ClInclude Include="src\model_win.h" />
     <ClInclude Include="src\game_tools_win.h" />
     <ClInclude Include="src\camfinder_win.h" />
+    <ClInclude Include="src\xenia_games_win.h" />
+    <ClInclude Include="src\xenia_pad_win.h" />
+    <ClInclude Include="src\xenia_play_win.h" />
+    <ClInclude Include="src\aim_page_win.h" />
+    <ClInclude Include="src\welcome_win.h" />
+    <ClInclude Include="src\studio_flow_win.h" />
+    <ClInclude Include="src\pad_profile_win.h" />
+    <ClInclude Include="src\ui_kit_win.h" />
     <ClInclude Include="src\ui_win.h" />
     <ClInclude Include="src\win_i18n.h" />
     <ClInclude Include="third_party\imgui\backends\imgui_impl_win32.h" />

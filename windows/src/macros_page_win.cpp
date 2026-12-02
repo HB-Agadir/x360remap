@@ -4,7 +4,8 @@
 // console Studio's macro editor (PadMacro / PadStep, ApplyPadButtons), with what only the
 // PC can offer: a timeline, recording the combo from the controller plugged into the PC,
 // templates of classic fighting-game motions, and a playback before sending.
-// No turbo / rapid fire on purpose (VISION.md 5f): a macro plays once per press.
+// Turbo (2026-11-28, HB allowed gameplay aids 2026-11-22): a macro with "repeat" plays its
+// two steps again while the button is held (CONTRACT.md).
 #include "macros_page_win.h"
 
 #include <windows.h>
@@ -194,6 +195,21 @@ void DrawMacrosPageWin(float w, float h, int& tab) {
         if (PillButton("##mc_trig", ex + ew - 300.0f, ly + 16.0f, 150.0f, 30.0f, chg, false)) s_capTrigger = live ? !s_capTrigger : false;
         if (PillButton("##mc_m", ex + ew - 140.0f, ly + 16.0f, 30.0f, 30.0f, "-", false) && m.btn > 0) { m.btn--; s_dirty = true; }
         if (PillButton("##mc_p", ex + ew - 100.0f, ly + 16.0f, 30.0f, 30.0f, "+", false) && m.btn < 31) { m.btn++; s_dirty = true; }
+        {   // turbo: the trigger's own button, on 50 ms / off 50 ms (10 per second) while held
+            const char* tl = m.repeat ? L4("Turbo : oui", "Turbo: on", "Turbo: s\xC3\xAD", "Turbo: sim") : L4("Turbo : non", "Turbo: off", "Turbo: no", "Turbo: n\xC3\xA3o");
+            if (PillButton("##mc_turbo", ex + ew - 460.0f, ly + 16.0f, 150.0f, 30.0f, tl, m.repeat)) {
+                if (!m.repeat) {
+                    unsigned mask = m.stepCount > 0 && m.steps[0].mask ? m.steps[0].mask : Bit(C_A);
+                    for (int c = 0; c < PAD_CELLS; c++) if (s_cfg.btnIdx[c] == m.btn) { mask = 1u << c; break; }
+                    m.repeat = true; m.stepCount = 2;
+                    m.steps[0].mask = mask; m.steps[0].ms = 50;
+                    m.steps[1].mask = 0;    m.steps[1].ms = 50;
+                } else {
+                    m.repeat = false;
+                }
+                s_dirty = true;
+            }
+        }
         for (int c = 0; c < PAD_CELLS; c++)
             if (s_cfg.btnIdx[c] == m.btn) {
                 Txt(g_fontGSmall, 13.0f, ex, ly + 50.0f, 0xF0B429, L4("Ce bouton fait d\xC3\xA9j\xC3\xA0 autre chose : la macro le remplacera.",

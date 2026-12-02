@@ -99,6 +99,7 @@
     <ClInclude Include="lang.h" />
     <ClInclude Include="camera_learn.h" />
     <ClInclude Include="known_controllers.h" />
+    <ClInclude Include="xbox_pad.h" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="hid_parser.cpp" />
@@ -114,6 +115,7 @@
     <ClCompile Include="camera_known.cpp" />
     <ClCompile Include="known_controllers.cpp" />
     <ClCompile Include="known_controllers_db.cpp" />
+    <ClCompile Include="xbox_pad.cpp" />
   </ItemGroup>
   <ItemGroup>
     <None Include="xex.xml" />

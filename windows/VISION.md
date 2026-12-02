@@ -227,10 +227,9 @@ how the last search went.
 **Honest limits shown on the page** (same text as the README):
 - some games keep their camera in a way not supported yet (Gears of War,
   Halo...);
-- **no recoil change, on purpose**: X360Remap will not touch recoil, because
-  removing recoil is the classic online cheat and would get the project seen
-  as a cheat tool. Only comfort options (view / weapon bob, lowering aim
-  assist offline) may come later.
+- recoil compensation is allowed (HB 2026-11-22, replaces the old refusal):
+  off by default, per game; see
+  `../docs/superpowers/specs/2026-11-22-x360remap-pc-xenia-design.md`.
 
 ### 5f. The Controller page - "your controller, tuned like a pro pad" (added 2026-10-24, HB)
 
@@ -269,10 +268,9 @@ The same pad plugged into the PC gives its real values live.
   and usable range (triggers that never reach 100 %).
 - Tuned and seen on the circle first, then "Send" like everything else.
 
-**Not done, on purpose** (same line as recoil): no turbo / rapid fire, no
-combat macros - that would make X360Remap look like a cheat tool. Comfort and
-accessibility only: **hold or toggle** for aim / sprint; later a **second
-layer** (hold one button = second layout).
+**Turbo / rapid fire and macros are allowed** (HB 2026-11-22, replaces the old
+refusal): off by default, per game. Also **hold or toggle** for aim / sprint;
+later a **second layer** (hold one button = second layout).
 
 | Where | Role |
 |---|---|

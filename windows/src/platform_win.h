@@ -22,6 +22,8 @@ struct WinSettings {
     bool checkUpdates;      // look for a new release on GitHub at start (off by default)
     bool updatePreviews;    // previews count as new releases
     long long seenRelease;  // GitHub id of the last release shown to the user
+    char xeniaExe[2048];    // Direct aim page: the Xenia exe (UTF-8), "" until chosen
+    int  destination;       // where the user plays: 0 not chosen (welcome page), 1 console, 2 Xenia, 3 both
 };
 
 namespace plat {

@@ -45,8 +45,7 @@ void Finish(CamJobState state, CamJobError error, const std::string& note) {
 }
 
 void Job(uint32_t titleId, bool check, std::string savedLines, void* studio) {
-    static bool logOpen = false;
-    if (!logOpen) { LogOpen((plat::DataDir() + "camera_finder_log.txt").c_str()); logOpen = true; }
+    CamFinderLogOpen();
     Log("--- X360Remap Studio, camera finder: %s for %08X", check ? "check" : "search", (unsigned)titleId);
     const std::string pathsPath = plat::DataDir() + "camera_paths.txt";
 
@@ -63,6 +62,23 @@ void Job(uint32_t titleId, bool check, std::string savedLines, void* studio) {
         return;
     }
     { std::lock_guard<std::mutex> l(g_lock); g_finder = &f; }
+    // The search turns the camera with the arrow keys, which are the right stick only in
+    // Xenia's own layout: the user's pad profile is set aside for the search (the pad falls
+    // back within 500 ms) and put back at the end (review 2026-11-24).
+    std::wstring profile, paused;
+    if (HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, x.Pid())) {
+        wchar_t exe[MAX_PATH * 2];
+        DWORD n = MAX_PATH * 2;
+        if (QueryFullProcessImageNameW(h, 0, exe, &n)) {
+            std::wstring dir(exe, n);
+            dir = dir.substr(0, dir.find_last_of(L"\\/") + 1);
+            profile = dir + L"x360remap_pad_profile.txt";
+            paused = profile + L".during_camera_search";
+            if (MoveFileExW(profile.c_str(), paused.c_str(), MOVEFILE_REPLACE_EXISTING)) { Log("pad profile set aside for the search"); Sleep(700); }
+            else profile.clear();
+        }
+        CloseHandle(h);
+    }
     f.BuildRanges(g);
     OverlayStart();
     OverlayClear();
@@ -113,11 +129,23 @@ void Job(uint32_t titleId, bool check, std::string savedLines, void* studio) {
     }
     AllKeysUp();
     OverlayStop();
+    // Back, unless the Studio wrote a newer one meanwhile (Play during the search).
+    if (!profile.empty() && !MoveFileExW(paused.c_str(), profile.c_str(), 0)) DeleteFileW(paused.c_str());
     { std::lock_guard<std::mutex> l(g_lock); g_finder = nullptr; g_view.scanning = false; }
     if (studio) FocusWindow((HWND)studio);
 }
 
 }  // namespace
+
+void CamFinderLogOpen() {
+    static std::once_flag once;
+    std::call_once(once, [] { LogOpen((plat::DataDir() + "camera_finder_log.txt").c_str()); });
+}
+
+bool CamFinderBusy() {
+    std::lock_guard<std::mutex> l(g_lock);
+    return g_view.state == CAMJOB_RUNNING;
+}
 
 void CamFinderStart(uint32_t titleId, bool check, const std::string& savedLines, void* studioWindow) {
     {

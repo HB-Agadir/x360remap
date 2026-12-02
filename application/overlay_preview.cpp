@@ -8,6 +8,7 @@
 
 #include "../X360Remap/hud_font.h"
 #include "../X360Remap/hud_art.h"
+#include "../X360Remap/hud_icons.h"   // HudBigGlyph: the big font plus the info panel's icons
 
 namespace {
 
@@ -29,6 +30,7 @@ uint32_t (*g_pack)(unsigned, unsigned, unsigned, unsigned) = 0;
 unsigned g_on = 0, g_off = 0, g_shade = 0, g_tag = 0;
 // Rectangle of what is drawn while g_track is on (the input drawing).
 bool g_track = false;
+bool g_french = false;   // the plugin writes the info panel in French or English only
 int g_minX, g_minY, g_maxX, g_maxY;
 
 // Same cut as the plugin: alpha 8 and more is a full pixel, less is not drawn.
@@ -66,13 +68,13 @@ void KeyShape(int x, int y, int w, int h, int skew, bool filled, unsigned rgb) {
 }
 
 int Text(int x, int y, const char* text, unsigned rgb, bool small) {
-    const HudGlyph* glyphs = small ? kHudSmallGlyphs : kHudBigGlyphs;
-    const uint8_t* data = small ? kHudSmallData : kHudBigData;
     const int h = small ? HUD_SMALL_HEIGHT : HUD_BIG_HEIGHT;
     for (; *text; text++) {
         const unsigned char ch = (unsigned char)*text;
-        if (ch < 32 || ch > 126) continue;
-        const HudGlyph& g = glyphs[ch - 32];
+        const uint8_t* data = kHudSmallData;
+        const HudGlyph* gp = small ? (ch >= 32 && ch <= 126 ? &kHudSmallGlyphs[ch - 32] : 0) : HudBigGlyph(ch, &data);
+        if (!gp) continue;
+        const HudGlyph& g = *gp;
         for (int j = 0; j < h; j++)
             for (int i = 0; i < g.w; i++) Blend(x + i, y + j, rgb, data[g.offset + j * g.w + i]);
         x += g.advance;
@@ -84,7 +86,9 @@ int TextWidth(const char* text, bool small) {
     int w = 0;
     for (; *text; text++) {
         const unsigned char ch = (unsigned char)*text;
-        if (ch >= 32 && ch <= 126) w += (small ? kHudSmallGlyphs : kHudBigGlyphs)[ch - 32].advance;
+        const uint8_t* data;
+        const HudGlyph* g = small ? (ch >= 32 && ch <= 126 ? &kHudSmallGlyphs[ch - 32] : 0) : HudBigGlyph(ch, &data);
+        if (g) w += g->advance;
     }
     return w;
 }
@@ -306,8 +310,19 @@ void OverlayPreviewRenderLive(const OverlaySettings& s, const OverlayLiveInput* 
     if (blockH) *blockH = any ? g_maxY - g_minY + 1 : 0;
 
     if (s.showStats) {
-        const char* line = "FPS 60   CPU 45C   GPU 52C";   // sample values
-        const int w = TextWidth(line, false);
-        TextShadow(w + 20 < OVPV_W ? OVPV_W - 12 - w : 8, 8, line, 0x7BE36A, false);
+        // Same panel as the plugin (X360Remap/main.cpp HudDrawStats), with sample values.
+        const HudStatsValues v = { 60, 45, 52, 21, 5, 1, 1, 0, 123456, 212, 0x1 | 0x2, 1310720, 35 * 1024 };
+        char items[HUD_ST_MAX][HUD_ST_CHARS], lines[HUD_ST_MAX][HUD_ST_LINE];
+        const int n = HudStatsLines(items, HudStatsItems(v, s.statsItems, g_french, items), s.statsVertical, lines);
+        int widths[HUD_ST_MAX];
+        for (int k = 0; k < n; k++) widths[k] = TextWidth(lines[k], false);
+        HudStatsBox boxes[HUD_ST_MAX];
+        const int count = HudStatsPlaceAll(s.statsCorner, n > 1, widths, n, OVPV_W, OVPV_H, boxes);
+        for (int k = 0; k < count; k++) {
+            KeyShape(boxes[k].x, boxes[k].y, boxes[k].w, boxes[k].h, 0, true, 0x0E1318);   // HUD_PANEL_RGB
+            Text(boxes[k].textX, boxes[k].textY, lines[k], 0x7BE36A, false);
+        }
     }
 }
+
+void OverlayPreviewSetFrench(bool french) { g_french = french; }

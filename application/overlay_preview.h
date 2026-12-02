@@ -33,3 +33,6 @@ struct OverlayLiveInput {
 void OverlayPreviewRenderLive(const OverlaySettings& s, const OverlayLiveInput* live, uint8_t* base, int pitch,
                               uint32_t (*pack)(unsigned r, unsigned g, unsigned b, unsigned a),
                               int* blockX, int* blockY, int* blockW, int* blockH);
+
+// The info panel's words follow the plugin: French, else English. Call before rendering.
+void OverlayPreviewSetFrench(bool french);

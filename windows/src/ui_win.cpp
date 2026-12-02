@@ -13,14 +13,21 @@
 
 #include "../../application/donation_links.h"
 #include "../../application/theme.h"
+#include "../../application/problem_report.h"
+#include "update_win.h"
 
 #include "camfinder_win.h"
+#include "aim_page_win.h"
+#include "studio_flow_win.h"
+#include "welcome_win.h"
+#include "xenia_play_win.h"
 #include "game_tools_win.h"
 #include "live_watch.h"
 #include "model_win.h"
 #include "platform_win.h"
 #include "sync.h"
 #include "win_i18n.h"
+#include "../../X360Remap/mapping.h"
 
 namespace {
 
@@ -36,6 +43,8 @@ bool g_openConnection = false, g_openMouseExtra = false, g_openGameAim = false;
 bool g_openLogs = false, g_openAdvanced = false, g_openShortcuts = false;
 bool g_openCamFinder = false;
 const char* g_camDemo = nullptr;    // --open=camfinder-<state>: screenshots
+uint32_t g_camTid = 0;              // game of the search when opened from the Direct aim page (0: Games page)
+std::string g_camName;
 
 void CenterNext(float w, float h) {
     const ImVec2 ds = ImGui::GetIO().DisplaySize;
@@ -326,6 +335,7 @@ void DrawGameAimDialog() {
         ImGui::Spacing();
         if (ImGui::Button(L4("Trouver la caméra (Xenia)", "Find the camera (Xenia)", "Encontrar la cámara (Xenia)", "Encontrar a câmera (Xenia)"))) {
             g_openCamFinder = true;
+            g_camTid = 0;
             ImGui::CloseCurrentPopup();
         }
         ImGui::Separator();
@@ -408,9 +418,9 @@ void DrawCamFinderDialog() {
     const bool running = v.state == CAMJOB_RUNNING;
     if (!running) DialogCloseCross();
 
-    uint32_t tid = 0;
-    std::string name;
-    const bool haveGame = ModelSelectedGame(tid, name);
+    uint32_t tid = g_camTid;
+    std::string name = g_camName;
+    const bool haveGame = g_camTid != 0 || ModelSelectedGame(tid, name);
     PushX360Font(g_fontTitle);
     ImGui::TextUnformatted(L4("Trouver la caméra", "Find the camera", "Encontrar la cámara", "Encontrar a câmera"));
     PopX360Font(g_fontTitle);
@@ -419,10 +429,10 @@ void DrawCamFinderDialog() {
 
     if (v.state == CAMJOB_IDLE) {
         CamStep(1, L4("Lance le jeu dans Xenia", "Start the game in Xenia", "Inicia el juego en Xenia", "Inicie o jogo no Xenia"),
-                L4("Xenia Canary, le clavier comme manette : keyboard_mode = 1 dans xenia-canary.config.toml. Les flèches doivent tourner la caméra.",
-                   "Xenia Canary, keyboard as the controller: keyboard_mode = 1 in xenia-canary.config.toml. The arrow keys must turn the camera.",
-                   "Xenia Canary, el teclado como mando: keyboard_mode = 1 en xenia-canary.config.toml. Las flechas deben girar la cámara.",
-                   "Xenia Canary, o teclado como controle: keyboard_mode = 1 no xenia-canary.config.toml. As setas devem girar a câmera."));
+                L4("Le plus simple : « Jouer dans Xenia » sur la page Visée directe (manette X360Remap). Sinon le clavier comme manette dans Xenia. Les flèches doivent tourner la caméra.",
+                   "Easiest: \"Play in Xenia\" on the Direct aim page (X360Remap pad). Otherwise the keyboard as the controller in Xenia. The arrow keys must turn the camera.",
+                   "Lo más fácil: «Jugar en Xenia» en la página Apuntado directo (mando X360Remap). Si no, el teclado como mando en Xenia. Las flechas deben girar la cámara.",
+                   "O mais fácil: \"Jogar no Xenia\" na página Mira direta (controle X360Remap). Senão, o teclado como controle no Xenia. As setas devem girar a câmera."));
         CamStep(2, L4("Va en jeu normal, quelques minutes après le début", "Go to normal gameplay, a few minutes in",
                       "Ve al juego normal, unos minutos después del inicio", "Vá para o jogo normal, alguns minutos depois do início"),
                 L4("Pas la première scène, une intro, une cinématique ou un menu : leur caméra est souvent bloquée. Tu dois pouvoir marcher et tourner. Puis reste immobile, regard droit devant.",
@@ -606,7 +616,33 @@ void DrawLiveTab(float footer) {
     PopX360Font(g_fontSmall);
 }
 
+// Problem report from the Windows Studio (2026-12-01, HB): the same report as the console
+// Studio, marked "Windows", plus the end of X360RemapWindows.log; the Windows user folder
+// is replaced by %USERPROFILE% (no user name sent). Sent to tools/report_receiver.
+static std::string BuildWindowsReport() {
+    std::string cur, prev, winLog;
+    plat::ReadWholeFile(plat::WorkFile(consync::kLogFiles[0]), cur);
+    plat::ReadWholeFile(plat::WorkFile(consync::kLogFiles[1]), prev);
+    plat::ReadWholeFile(plat::DataDir() + "X360RemapWindows.log", winLog);
+    const std::string line = "Report sent by the user from the Windows Studio";
+    std::string ver = std::string("Windows ") + kWinAppVersion;
+    std::string r = BuildProblemReport(line, PrPickLog(line, cur, prev), ver.c_str(), 80);
+    // last 60 lines of the Windows log
+    size_t at = winLog.size();
+    for (int n = 0; n < 61 && at > 0; n++) { at = winLog.rfind('\n', at - 1); if (at == std::string::npos) { at = 0; break; } }
+    r += "--- end of X360RemapWindows.log ---\n" + winLog.substr(at) + "\n";
+    char prof[MAX_PATH] = "";
+    const DWORD n = GetEnvironmentVariableA("USERPROFILE", prof, MAX_PATH);
+    if (n > 3 && n < MAX_PATH) {
+        const std::string u(prof);
+        for (size_t p = r.find(u); p != std::string::npos; p = r.find(u, p)) r.replace(p, u.size(), "%USERPROFILE%");
+    }
+    if (r.size() > 60000) r.resize(60000);   // the receiver takes 64 KB at most
+    return r;
+}
+
 void DrawLogsDialog() {
+    static bool s_reportAsk = false;
     static std::string s_text[4];
     static uint64_t s_stamp[4] = { 1, 1, 1, 1 };
     if (g_openLogs) { ImGui::OpenPopup("##dlg_logs"); g_openLogs = false; }
@@ -659,6 +695,29 @@ void DrawLogsDialog() {
     if (ImGui::Button(consync::Busy() ? L4("En cours...", "Working...", "En curso...", "Em andamento...")
                                       : L4("Actualiser", "Refresh", "Actualizar", "Atualizar")))
         consync::RefreshLogs();
+    ImGui::SameLine();
+    if (s_reportAsk) {
+        ImGui::TextColored(kDim, "%s", L4("Envoyer les journaux du plugin et du Studio Windows ? Aucune donnée personnelle.",
+                                          "Send the plugin and Windows Studio logs? No personal data.",
+                                          "¿Enviar los registros del plugin y del Studio de Windows? Sin datos personales.",
+                                          "Enviar os registros do plugin e do Studio do Windows? Sem dados pessoais."));
+        ImGui::SameLine();
+        if (ImGui::Button(L4("Envoyer", "Send", "Enviar", "Enviar"))) {
+            // shortcut: sent on the UI thread (up to ~30 s if the network hangs); move to a thread if testers complain.
+            std::string err;
+            const std::string report = BuildWindowsReport();
+            const bool ok = HttpPostText("https://x360remap-reports.x360remap.workers.dev/report", report, err);
+            plat::Log("Problem report %s (%u bytes) %s", ok ? "sent" : "NOT sent", (unsigned)report.size(), err.c_str());
+            if (ok) plat::Toast("%s", L4("Rapport envoyé, merci !", "Report sent, thank you!", "Informe enviado, ¡gracias!", "Relatório enviado, obrigado!"));
+            else plat::Toast("%s %s", L4("Envoi impossible :", "Could not send:", "No se pudo enviar:", "Não foi possível enviar:"), err.c_str());
+            s_reportAsk = false;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button(L4("Annuler", "Cancel", "Cancelar", "Cancelar"))) s_reportAsk = false;
+        ImGui::EndPopup();
+        return;
+    }
+    if (ImGui::Button(L4("Envoyer un rapport", "Send a report", "Enviar un informe", "Enviar um relatório"))) s_reportAsk = true;
     ImGui::SameLine();
     if (ImGui::Button(L4("Enregistrer un zip à envoyer", "Save a zip to send", "Guardar un zip para enviar", "Salvar um zip para enviar"))) {
         std::string path;
@@ -963,12 +1022,16 @@ void DrawInstallDialog() {
 // Dialog: devices plugged into this PC
 // ============================================================================
 bool g_openPcDevices = false;
+static bool s_noPcAsk = false;   // --open=pad-demo screenshots: no question over the page
 
 void DrawPcDevicesDialog() {
     // Asked once per session on its own, when a keyboard or mouse of the PC is
     // unknown to the console and was never answered.
     static bool s_askedThisSession = false;
-    if (!s_askedThisSession && ModelPcDevicesToAsk() > 0 && !ImGui::IsPopupOpen("##dlg_pcdev") && !ImGui::IsPopupOpen("##dlg_wizard") &&
+    // Console path only, once the console answers (studio_flow_win.cpp), never over the welcome page.
+    if (!s_askedThisSession && !s_noPcAsk && !WelcomeActive() &&
+        StudioAskPcDevices(plat::Settings().destination, consync::State() == consync::LINK_CONNECTED, ModelPcDevicesToAsk()) &&
+        !ImGui::IsPopupOpen("##dlg_pcdev") && !ImGui::IsPopupOpen("##dlg_wizard") &&
         !ImGui::IsPopupOpen("##dlg_cam_finder")) {   // never over a camera search
         s_askedThisSession = true;
         g_openPcDevices = true;
@@ -1473,6 +1536,7 @@ void DrawStatusBar(float canvasW, float canvasH) {
     ImGui::SameLine();
     if (ImGui::Button(labels[3])) ImGui::OpenPopup("##file_menu");
     if (ImGui::BeginPopup("##file_menu")) {
+        if (ImGui::Selectable(L4("Où jouer (console, Xenia)...", "Where to play (console, Xenia)...", "Dónde jugar (consola, Xenia)...", "Onde jogar (console, Xenia)..."))) WelcomeOpen();
         if (ImGui::Selectable(L4("Installer X360Remap sur la console (assistant)...", "Install X360Remap on the console (wizard)...",
                                  "Instalar X360Remap en la consola (asistente)...", "Instalar o X360Remap no console (assistente)..."))) g_openWizard = true;
         if (ImGui::Selectable(L4("Ouvrir un X360Remap.json...", "Open an X360Remap.json...", "Abrir un X360Remap.json...", "Abrir um X360Remap.json..."))) OpenLocalConfig();
@@ -1522,6 +1586,9 @@ void UiWinOpenDialog(const char* name) {
     else if (strcmp(name, "game") == 0) g_openGameAim = true;
     else if (strcmp(name, "camfinder") == 0) g_openCamFinder = true;
     else if (strncmp(name, "camfinder-", 10) == 0) { g_openCamFinder = true; g_camDemo = name + 10; }
+    else if (strncmp(name, "play-", 5) == 0) XeniaPlayDemo(name + 5);   // Direct aim page states (with --tab=5)
+    else if (strcmp(name, "aim-consent") == 0) AimPageShowPadConsent();
+    else if (strcmp(name, "welcome") == 0) WelcomeOpen();
     else if (strcmp(name, "logs") == 0) g_openLogs = true;
     else if (strcmp(name, "advanced") == 0) g_openAdvanced = true;
     else if (strcmp(name, "shortcuts") == 0) g_openShortcuts = true;
@@ -1531,6 +1598,30 @@ void UiWinOpenDialog(const char* name) {
     else if (strcmp(name, "keyboards") == 0) UiGlossyOpenDeviceMenu(0);   // screenshots of the device lists
     else if (strcmp(name, "mice") == 0) UiGlossyOpenDeviceMenu(1);
     else if (strcmp(name, "pad") == 0) ModelOpenPad(0);
+    else if (strncmp(name, "pad-demo", 8) == 0) {   // pad-demo / pad-demo-turbo: original controller, no console
+        consync::DemoPlugged('x', XBOX_PAD_VID, XBOX_PAD_PID_BASE);
+        s_noPcAsk = true;
+        ModelOpenPad(0);
+        if (strcmp(name, "pad-demo-turbo") == 0) UiGlossyDemoTurbo();
+        if (strcmp(name, "pad-demo-ask") == 0) UiGlossyDemoPadAsk();
+    }
+    else if (strncmp(name, "howto-console", 13) == 0) {   // howto-console0..4: the console How it works page
+        ModelDemoHowTo(name[13] ? name[13] - '0' : 0);
+    }
+    else if (strcmp(name, "quit-demo") == 0 || strcmp(name, "quit-ask-demo") == 0) {
+        s_noPcAsk = true;
+        ModelDemoQuit(strcmp(name, "quit-demo") == 0 ? 1 : 2);
+    }
+    else if (strcmp(name, "report-demo") == 0) {
+        s_noPcAsk = true;
+        ModelDemoReport("[52310ms] EXCEPTION polling thread: phase=3 code=c0000005 - caught, thread keeps running");
+    }
+}
+
+void UiWinOpenCamFinder(uint32_t titleId, const std::string& name) {
+    g_camTid = titleId;
+    g_camName = name;
+    g_openCamFinder = true;
 }
 
 void UiWinDraw(float canvasW, float canvasH, void* hwnd) {

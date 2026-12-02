@@ -107,7 +107,17 @@ enum NotifyStrId {
 	STR_LEARN_BTN_STOP,
 	STR_AIM_OFF,                     // "Direct aim off for this game (Win+Shift+D to turn it back on)"
 	STR_AIM_ON,                      // "Direct aim on"
-	STR_CONFIG_RELOADED,             // "Settings reloaded (Win+Shift+R)"
+	STR_CONFIG_RELOADED,
+	STR_LIVE_GIMX_SPEED_FMT,         // "GIMX speed: %.2f H / %.2f V (this game)" (1.4.2)
+	STR_LIVE_GIMX_DZ_FMT,            // "GIMX dead zone: %d (this game)"
+	STR_LIVE_GIMX_EXP_FMT,           // "GIMX exponent: %.2f (this game)"
+	STR_LIVE_GIMX_FILTER_FMT,        // "GIMX filter: %d %% (this game)"             // "Settings reloaded (Win+Shift+R)"
+	STR_XPAD_SUSPENDED,              // "Original controller reset until the console restarts" (2026-11-28)
+	STR_MACROS_ACTIVE,               // "Turbo / macros active for this game" (2026-11-28)
+	STR_REPORT_PENDING,              // "X360Remap noted a problem: open X360Remap Studio..." (2026-11-30)
+	STR_LEARN_SAVED_V,
+	STR_LEARN_BOX_NO_H,
+	STR_LEARN_AUTO_CHECK,
 
 	STR_NOTIFY_COUNT
 };

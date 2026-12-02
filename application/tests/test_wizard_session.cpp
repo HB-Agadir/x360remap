@@ -7,6 +7,8 @@
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <iterator>
 #include <fstream>
 #include <string>
 
@@ -741,8 +743,82 @@ static void TestPadConfig() {
     std::remove(sp);
 }
 
+// Original Xbox 360 controllers, turbo and per-game macros (2026-11-28).
+static std::string ReadAll(const char* path) {
+    std::ifstream f(path, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+}
+
+static void TestXboxPadData() {
+    std::printf("TestXboxPadData\n");
+    const char* sp = "/tmp/test_xpad_state.json";
+    WriteFile(sp, R"JSON({ "keyCode": -1, "tick": 7, "devs": "k:046d:c33a;x:0000:3601;x:0000:3602;m:1532:0067;c:0079:0006", "xBtn": "1:0x0001;2:0x0010" })JSON");
+    InputStateSnapshot s = ReadInputState(sp);
+    CHECK(s.valid && s.devCount == 5);
+    CHECK(s.devType[0] == 'k' && s.devType[1] == 'x' && s.devType[2] == 'x' && s.devType[3] == 'm' && s.devType[4] == 'c');
+    CHECK(s.devVid[1] == 0 && s.devPid[1] == 0x3601 && s.devPid[2] == 0x3602 && s.devPid[4] == 6);
+    CHECK(s.hasXBtn && s.xBtn[0] == 1 && s.xBtn[1] == 0x10 && s.xBtn[2] == 0 && s.xBtn[3] == 0);
+    WriteFile(sp, R"JSON({ "keyCode": -1, "tick": 7, "devs": "k:046d:c33a" })JSON");
+    s = ReadInputState(sp);
+    CHECK(s.valid && !s.hasXBtn && s.xBtn[0] == 0);
+    std::remove(sp);
+
+    const char* path = "/tmp/test_xpad_config.json";
+    WriteFile(path, "[]");
+    PadConfig pc;
+    ClearDynamicMappings();
+    CHECK(!ReadPadConfig(0, 0x3601, pc, path));            // not configured yet: original buttons
+    CHECK(!pc.hasEntry && pc.btnIdx[0] == 0 && pc.btnIdx[5] == 5 && pc.btnIdx[16] == 16);
+    int idx[PAD_CELLS];
+    for (int i = 0; i < PAD_CELLS; i++) idx[i] = i;
+    idx[0] = 1; idx[1] = 0;                                 // swap A and B
+    ClearDynamicMappings();
+    CHECK(ApplyPadButtons(0, 0x3601, idx, nullptr, 0, path));   // created, no axes needed
+    ClearDynamicMappings();
+    CHECK(ReadPadConfig(0, 0x3601, pc, path));
+    CHECK(pc.hasEntry && !pc.hasAxes && pc.btnIdx[0] == 1 && pc.btnIdx[1] == 0 && pc.btnIdx[2] == 2);
+
+    PadMacro dev[1], turbo[1];
+    std::memset(dev, 0, sizeof(dev)); std::memset(turbo, 0, sizeof(turbo));
+    dev[0].btn = 4; dev[0].stepCount = 1; dev[0].steps[0].mask = 3; dev[0].steps[0].ms = 0;
+    turbo[0].btn = 7; turbo[0].stepCount = 2; turbo[0].repeat = true;
+    turbo[0].steps[0].mask = 1u << 7; turbo[0].steps[0].ms = 50;
+    turbo[0].steps[1].mask = 0;       turbo[0].steps[1].ms = 50;
+    ClearDynamicMappings();
+    CHECK(ApplyPadMacrosForGame(0, 0x3601, 0, dev, 1, path));
+    ClearDynamicMappings();
+    CHECK(ApplyPadMacrosForGame(0, 0x3601, 0x4D5308BC, turbo, 1, path));
+    PadMacro out[PAD_MACROS_MAX_CFG];
+    int n = -1;
+    ClearDynamicMappings();
+    CHECK(ReadPadMacrosForGame(0, 0x3601, 0x4D5308BC, out, &n, path));
+    CHECK(n == 1 && out[0].btn == 7 && out[0].repeat && out[0].stepCount == 2 && out[0].steps[0].mask == (1u << 7) && out[0].steps[1].ms == 50);
+    ClearDynamicMappings();
+    CHECK(ReadPadMacrosForGame(0, 0x3601, 0, out, &n, path));
+    CHECK(n == 1 && out[0].btn == 4 && !out[0].repeat);
+    ClearDynamicMappings();
+    CHECK(ReadPadMacrosForGame(0, 0x3601, 0x12345678, out, &n, path) && n == 0);   // a game with none of its own
+    const std::string file = ReadAll(path);
+    CHECK(file.find("\"repeat\": true") != std::string::npos && file.find("\"titleId\": 1297287356") != std::string::npos);
+    ClearDynamicMappings();
+    CHECK(ReadPadConfig(0, 0x3601, pc, path));
+    CHECK(pc.btnIdx[0] == 1 && pc.macroCount == 1 && pc.macros[0].btn == 4);   // buttons and device macros untouched
+    // Saving the buttons page again keeps a device turbo.
+    turbo[0].btn = 6;
+    ClearDynamicMappings();
+    CHECK(ApplyPadButtons(0, 0x3601, idx, turbo, 1, path));
+    ClearDynamicMappings();
+    CHECK(ReadPadConfig(0, 0x3601, pc, path) && pc.macroCount == 1 && pc.macros[0].repeat && pc.macros[0].btn == 6);
+    // Per-game macros of a USB pad need its entry; an unknown USB pad is refused.
+    ClearDynamicMappings();
+    CHECK(!ApplyPadMacrosForGame(0x1234, 9, 0x4D5308BC, turbo, 1, path));
+    ClearDynamicMappings();
+    std::remove(path);
+}
+
 int main() {
     TestPadConfig();
+    TestXboxPadData();
     TestReadInputState();
     TestWizardSessionEndToEnd();
     TestWizardPreservesOtherDeviceEntries();

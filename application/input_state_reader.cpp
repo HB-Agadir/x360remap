@@ -24,17 +24,17 @@ InputStateSnapshot ReadInputState() {
 }
 
 InputStateSnapshot ReadInputState(const char* path) {
-    InputStateSnapshot snap;
-
     std::ifstream file(path, std::ios::binary);
     if (!file.is_open())
-        return snap; // valid stays false
+        return InputStateSnapshot(); // valid stays false
 
     std::ostringstream ss;
     ss << file.rdbuf();
-    std::string content = ss.str();
-    file.close();
+    return ParseInputState(ss.str());
+}
 
+InputStateSnapshot ParseInputState(const std::string& content) {
+    InputStateSnapshot snap;
     rapidjson::Document doc;
     doc.Parse(content.c_str());
     if (doc.HasParseError() || !doc.IsObject())
@@ -90,14 +90,30 @@ InputStateSnapshot ReadInputState(const char* path) {
     if (doc.HasMember("devs") && doc["devs"].IsString()) {
         snap.hasDevs = true;
         const char* d = doc["devs"].GetString();
-        while (*d && snap.devCount < 4) {
+        while (*d && snap.devCount < 8) {
             unsigned int v = 0, p = 0;
             char t = 0;
-            if (sscanf(d, "%c:%4x:%4x", &t, &v, &p) == 3 && (t == 'k' || t == 'm' || t == 'c')) {
+            if (sscanf(d, "%c:%4x:%4x", &t, &v, &p) == 3 && (t == 'k' || t == 'm' || t == 'c' || t == 'x')) {
                 snap.devType[snap.devCount] = t;
                 snap.devVid[snap.devCount]  = (uint16_t)v;
                 snap.devPid[snap.devCount]  = (uint16_t)p;
                 snap.devCount++;
+            }
+            const char* next = strchr(d, ';');
+            if (!next) break;
+            d = next + 1;
+        }
+    }
+
+    // "1:0x0001;2:0x0010" - voir FormatXboxPadButtons (X360Remap/main.cpp).
+    if (doc.HasMember("xBtn") && doc["xBtn"].IsString()) {
+        const char* d = doc["xBtn"].GetString();
+        while (*d) {
+            int player = 0;
+            unsigned int mask = 0;
+            if (sscanf(d, "%d:%x", &player, &mask) == 2 && player >= 1 && player <= 4) {
+                snap.xBtn[player - 1] = mask;
+                snap.hasXBtn = true;
             }
             const char* next = strchr(d, ';');
             if (!next) break;

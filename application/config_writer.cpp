@@ -252,6 +252,70 @@ typedef char PadStepsMatchPlugin[(PAD_STEPS_MAX_CFG == MAX_MACRO_STEPS && PAD_MA
 
 static uint32_t PadCellBit(int cell) { return MacroFieldBit(GetButtonFieldPtr(kPadFieldNames[cell])); }
 
+// Plugin macros -> Studio macros (cell masks). Returns the count written to out.
+static int ToPadMacros(const HidButtonMacro* list, int n, PadMacro* out) {
+    int count = 0;
+    for (int k = 0; list && k < n && count < PAD_MACROS_MAX_CFG; k++) {
+        const HidButtonMacro& mc = list[k];
+        PadMacro& pm = out[count];
+        pm.btn = mc.idx; pm.stepCount = 0; pm.repeat = mc.repeat != 0;
+        for (int s = 0; s < mc.stepCount && pm.stepCount < PAD_STEPS_MAX_CFG; s++) {
+            PadStep& st = pm.steps[pm.stepCount];
+            st.mask = 0;
+            for (int i = 0; i < PAD_CELLS; i++) if (PadCellBit(i) & mc.steps[s].mask) st.mask |= 1u << i;
+            st.ms = mc.steps[s].ms;
+            pm.stepCount++;
+        }
+        if (pm.stepCount > 0) count++;
+    }
+    return count;
+}
+
+// Studio macros -> plugin macros, appended to out (at most MAX_MACROS).
+static void FromPadMacros(const PadMacro* macros, int macroCount, std::vector<HidButtonMacro>& out) {
+    if (macroCount > PAD_MACROS_MAX_CFG) macroCount = PAD_MACROS_MAX_CFG;
+    for (int k = 0; macros && k < macroCount && out.size() < MAX_MACROS; k++) {
+        if (macros[k].btn < 0 || macros[k].btn > 31) continue;
+        HidButtonMacro mc = {};
+        mc.idx = (uint8_t)macros[k].btn;
+        mc.repeat = macros[k].repeat ? 1 : 0;
+        for (int s = 0; s < macros[k].stepCount && mc.stepCount < MAX_MACRO_STEPS; s++) {
+            const PadStep& in = macros[k].steps[s];
+            HidMacroStep st;
+            st.mask = 0;
+            for (int i = 0; i < PAD_CELLS; i++) if (in.mask & (1u << i)) st.mask |= PadCellBit(i);
+            st.ms = (uint16_t)(in.ms <= 0 ? 0 : in.ms < 16 ? 16 : in.ms > 5000 ? 5000 : in.ms);
+            if (st.mask == 0 && st.ms == 0) continue;   // a pause needs a duration
+            mc.steps[mc.stepCount++] = st;
+        }
+        if (mc.stepCount > 0) out.push_back(mc);
+    }
+}
+
+// Original controller: an input cell no entry uses keeps its meaning (xbox_pad.h),
+// so its own output cell shows it, unless that cell already has a button or the
+// input is a macro trigger.
+static void FillOriginalButtons(PadConfig& out) {
+    for (int in = 0; in < PAD_CELLS; in++) {
+        bool used = false;
+        for (int c = 0; c < PAD_CELLS && !used; c++) used = out.btnIdx[c] == in;
+        for (int k = 0; k < out.macroCount && !used; k++) used = out.macros[k].btn == in;
+        if (!used && out.btnIdx[in] < 0) out.btnIdx[in] = in;
+    }
+}
+
+// Entry of the device in the dynamic tables; an original controller gets one.
+static HidDeviceMapping* FindOrAddPadEntry(uint16_t vid, uint16_t pid) {
+    HidDeviceMapping* m = FindDynamicMapping(vid, pid);
+    if (m || !IsXboxPadId(vid, pid)) return m;
+    HidDeviceMapping fresh = {};
+    fresh.vendorId = vid;
+    fresh.productId = pid;
+    fresh.sensitivityCurveExponent = 1.0f;
+    g_dynamicMappings.push_back(fresh);
+    return &g_dynamicMappings.back();
+}
+
 bool ReadPadConfig(uint16_t vid, uint16_t pid, PadConfig& out) {
     return ReadPadConfig(vid, pid, out, kDefaultConfigPath);
 }
@@ -263,7 +327,10 @@ bool ReadPadConfig(uint16_t vid, uint16_t pid, PadConfig& out, const char* confi
     for (int i = 0; i < PAD_CELLS; i++) out.btnIdx[i] = -1;
     LoadMappingsFromFile(configPath);
     HidDeviceMapping* m = FindDynamicMapping(vid, pid);
-    if (!m) return false;
+    if (!m) {
+        if (IsXboxPadId(vid, pid)) FillOriginalButtons(out);
+        return false;
+    }
     out.hasEntry = true;
     out.hasAxes = m->axisMapCount > 0;
     out.invertRY = m->invert.invertRY;
@@ -274,19 +341,8 @@ bool ReadPadConfig(uint16_t vid, uint16_t pid, PadConfig& out, const char* confi
             if (name && strcmp(name, kPadFieldNames[i]) == 0 && out.btnIdx[i] < 0)
                 out.btnIdx[i] = m->buttonMap[b].idx;
     }
-    for (uint8_t k = 0; k < m->macroCount && out.macroCount < PAD_MACROS_MAX_CFG; k++) {
-        const HidButtonMacro& mc = m->macros[k];
-        PadMacro& pm = out.macros[out.macroCount];
-        pm.btn = mc.idx; pm.stepCount = 0;
-        for (int s = 0; s < mc.stepCount && pm.stepCount < PAD_STEPS_MAX_CFG; s++) {
-            PadStep& st = pm.steps[pm.stepCount];
-            st.mask = 0;
-            for (int i = 0; i < PAD_CELLS; i++) if (PadCellBit(i) & mc.steps[s].mask) st.mask |= 1u << i;
-            st.ms = mc.steps[s].ms;
-            pm.stepCount++;
-        }
-        if (pm.stepCount > 0) out.macroCount++;
-    }
+    out.macroCount = ToPadMacros(m->macros, m->macroCount, out.macros);
+    if (IsXboxPadId(vid, pid)) FillOriginalButtons(out);
     return true;
 }
 
@@ -297,27 +353,12 @@ bool ApplyPadButtons(uint16_t vid, uint16_t pid, const int btnIdx[PAD_CELLS], co
 bool ApplyPadButtons(uint16_t vid, uint16_t pid, const int btnIdx[PAD_CELLS], const PadMacro* macros, int macroCount, const char* configPath) {
     if (!LoadMappingsForUpdate(configPath))
         return false;
-    HidDeviceMapping* m = FindDynamicMapping(vid, pid);
-    if (!m || m->axisMapCount == 0)
+    HidDeviceMapping* m = FindOrAddPadEntry(vid, pid);
+    if (!m || (m->axisMapCount == 0 && !IsXboxPadId(vid, pid)))
         return false;   // see config_writer.h: no entry / no axes = do not touch
 
     std::unique_ptr<DynamicMappingData> data(new DynamicMappingData());
-    if (macroCount > PAD_MACROS_MAX_CFG) macroCount = PAD_MACROS_MAX_CFG;
-    for (int k = 0; k < macroCount && data->macroEntries.size() < MAX_MACROS; k++) {
-        if (macros[k].btn < 0 || macros[k].btn > 31) continue;
-        HidButtonMacro mc = {};
-        mc.idx = (uint8_t)macros[k].btn;
-        for (int s = 0; s < macros[k].stepCount && mc.stepCount < MAX_MACRO_STEPS; s++) {
-            const PadStep& in = macros[k].steps[s];
-            HidMacroStep st;
-            st.mask = 0;
-            for (int i = 0; i < PAD_CELLS; i++) if (in.mask & (1u << i)) st.mask |= PadCellBit(i);
-            st.ms = (uint16_t)(in.ms <= 0 ? 0 : in.ms < 16 ? 16 : in.ms > 5000 ? 5000 : in.ms);
-            if (st.mask == 0 && st.ms == 0) continue;   // a pause needs a duration
-            mc.steps[mc.stepCount++] = st;
-        }
-        if (mc.stepCount > 0) data->macroEntries.push_back(mc);
-    }
+    FromPadMacros(macros, macroCount, data->macroEntries);
     for (int i = 0; i < PAD_CELLS; i++) {
         if (btnIdx[i] < 0 || btnIdx[i] > 31) continue;
         bool isMacro = false;   // a macro button is not also a plain button
@@ -331,6 +372,45 @@ bool ApplyPadButtons(uint16_t vid, uint16_t pid, const int btnIdx[PAD_CELLS], co
     m->buttonMap = data->buttonEntries.data();
     m->buttonMapCount = static_cast<uint8_t>(data->buttonEntries.size());
     m->macros = data->macroEntries.data();
+    m->macroCount = static_cast<uint8_t>(data->macroEntries.size());
+    g_dynamicData.push_back(std::move(data));
+    return SaveMappingsToFile(configPath);
+}
+
+bool ReadPadMacrosForGame(uint16_t vid, uint16_t pid, uint32_t titleId, PadMacro* out, int* count) {
+    return ReadPadMacrosForGame(vid, pid, titleId, out, count, kDefaultConfigPath);
+}
+
+bool ReadPadMacrosForGame(uint16_t vid, uint16_t pid, uint32_t titleId, PadMacro* out, int* count, const char* configPath) {
+    *count = 0;
+    LoadMappingsFromFile(configPath);
+    HidDeviceMapping* m = FindDynamicMapping(vid, pid);
+    if (!m) return false;
+    if (titleId == 0) { *count = ToPadMacros(m->macros, m->macroCount, out); return true; }
+    for (uint8_t i = 0; i < m->profileCount; i++)
+        if (m->profiles[i].titleId == titleId)
+            *count = ToPadMacros(m->profiles[i].macros, m->profiles[i].macroCount, out);
+    return true;
+}
+
+bool ApplyPadMacrosForGame(uint16_t vid, uint16_t pid, uint32_t titleId, const PadMacro* macros, int count) {
+    return ApplyPadMacrosForGame(vid, pid, titleId, macros, count, kDefaultConfigPath);
+}
+
+bool ApplyPadMacrosForGame(uint16_t vid, uint16_t pid, uint32_t titleId, const PadMacro* macros, int count, const char* configPath) {
+    if (!LoadMappingsForUpdate(configPath))
+        return false;
+    HidDeviceMapping* m = FindOrAddPadEntry(vid, pid);
+    if (!m) return false;   // a USB pad the plugin has not written yet
+    std::unique_ptr<DynamicMappingData> data(new DynamicMappingData());
+    FromPadMacros(macros, count, data->macroEntries);
+    if (titleId != 0) {
+        const bool ok = SetProfileMacros(vid, pid, titleId, data->macroEntries.empty() ? nullptr : &data->macroEntries[0],
+                                         (uint8_t)data->macroEntries.size());
+        g_dynamicData.push_back(std::move(data));   // SetProfileMacros copied them; kept like every generation
+        return ok && SaveMappingsToFile(configPath);
+    }
+    m->macros = data->macroEntries.empty() ? nullptr : data->macroEntries.data();
     m->macroCount = static_cast<uint8_t>(data->macroEntries.size());
     g_dynamicData.push_back(std::move(data));
     return SaveMappingsToFile(configPath);
@@ -532,6 +612,13 @@ std::vector<MouseProfileInfo> ListMouseProfiles(uint16_t vid, uint16_t pid, cons
         info.stickLayout = p.stickLayout;
         info.antiDeadzoneY = p.antiDeadzoneY;
         info.smoothingMs = p.smoothingMs;
+        info.gimxMode = p.gimxMode;
+        info.gimxDeadZone = p.gimxDeadZone;
+        info.gimxMultX = p.gimxMultX;
+        info.gimxMultY = p.gimxMultY;
+        info.gimxExponent = p.gimxExponent;
+        info.gimxFilter = p.gimxFilter;
+        info.gimxBuffer = p.gimxBuffer;
         result.push_back(info);
     }
     return result;
@@ -588,6 +675,28 @@ bool ApplyMouseProfileFull(uint16_t vid, uint16_t pid, uint32_t titleId,
 
 bool RemoveMouseProfile(uint16_t vid, uint16_t pid, uint32_t titleId) {
     return RemoveMouseProfile(vid, pid, titleId, kDefaultConfigPath);
+}
+
+void GimxEditorValues(const MouseProfileInfo* p, int* mode, float* dz, float* mx, float* my,
+                      float* ex, float* fi, int* buf) {
+    *mode = p ? p->gimxMode : GIMX_MODE_INHERIT;
+    if (p && p->gimxMode == GIMX_MODE_ON) {
+        *dz = p->gimxDeadZone; *mx = p->gimxMultX; *my = p->gimxMultY;
+        *ex = p->gimxExponent; *fi = p->gimxFilter; *buf = p->gimxBuffer;
+    } else {   // starting point, tuned on HB's console (Rogue Warrior, 2026-11-18)
+        *dz = 20.0f; *mx = 4.0f; *my = 4.0f; *ex = 0.85f; *fi = 0.5f; *buf = 2;
+    }
+}
+
+bool ApplyMouseProfileGimx(uint16_t vid, uint16_t pid, uint32_t titleId, int mode,
+                           float deadZone, float multX, float multY, float exponent,
+                           float filter, int32_t buffer, const char* configPath) {
+    if (!configPath) configPath = kDefaultConfigPath;
+    if (!LoadMappingsForUpdate(configPath))   // AUDIT I4: never overwrite an unreadable file
+        return false;
+    if (!SetMouseProfileGimx(vid, pid, titleId, mode, deadZone, multX, multY, exponent, filter, buffer))
+        return false;
+    return SaveMappingsToFile(configPath);
 }
 
 std::vector<uint32_t> ListKnownTitleIds() {

@@ -21,6 +21,8 @@
 #include <cmath>
 #include <vector>
 
+static void SlidersPanel(float x, float y, float topH, float botH);   // defined at file scope further down
+static void BadgeScaled(int cell, float cx, float cy, float sc, int alpha);   // defined further down, used by DeviceMenu
 namespace {
 
 const UiSkinTex* s_tex = 0;
@@ -202,6 +204,7 @@ bool PadChip(bool selected, bool alive) {
     DrawPadGlyph(GL_IcoPad.x, GL_IcoPad.y, GL_IcoPad.w, GL_IcoPad.h);
     ImgAt(alive ? GA_DOT_ON : GA_DOT_RED, GL_DotPad);
     ImgAt(GA_CHEVRON, GL_ChevronPad);
+    if (h.hot && !alive && !selected) ImGui::SetTooltip("%s", Tr(STR_PAD_PLUG_ONE));
     return h.pressed;
 }
 
@@ -231,8 +234,9 @@ int DeviceMenu(int d, const UiDeviceEntry* list, int count, int sel, const GlRec
         Img(list[i].active ? GA_DOT_ON : GA_DOT_RED, mx + 14.0f, ry + rowH * 0.5f - 5.0f);
         const float idW = TextW(g_fontGBody, 22.0f, list[i].id);
         Text(on ? g_fontGBodyM : g_fontGBody, 24.0f, mx + 34.0f, ry + rowH * 0.5f,
-             Rgb(on || h.hot ? kGold : kTxt), list[i].name, AL_L, mw - 34.0f - idW - 30.0f);
+             Rgb(on || h.hot ? kGold : kTxt), list[i].name, AL_L, mw - 34.0f - idW - (list[i].xbox ? 56.0f : 30.0f));
         Text(g_fontGBody, 22.0f, mx + mw - 14.0f, ry + rowH * 0.5f, Rgb(kTxt3), list[i].id, AL_R);
+        if (list[i].xbox) BadgeScaled(12, mx + mw - 30.0f - idW, ry + rowH * 0.5f, 0.6f, 255);   // Guide
         if (h.pressed) { picked = i; close = true; }
     }
     {
@@ -264,6 +268,17 @@ const int kGridBadge[21] = {
 void UiGlossySetTextures(const UiSkinTex* tex) { s_tex = tex; }
 
 void UiGlossyOpenDeviceMenu(int which) { s_menu = which; }
+bool UiGlossyMenuOpen() { return s_menu >= 0; }
+// Frame of the last pad-page capture (UiGlossyPadCapturing). A frame number, so it
+// ends by itself when the pad page is no longer drawn.
+static int s_padCapFrame = -100;
+bool UiGlossyPadCapturing() { return ImGui::GetFrameCount() - s_padCapFrame <= 1; }
+void UiGlossyCloseMenus() { s_menu = -1; }   // B on the pad (2026-11-30): only a pick or a click closed them
+static bool s_quitButton = false, s_quitPressed = false;
+void UiGlossySetQuitButton(bool on) { s_quitButton = on; }
+bool UiGlossyTakeQuitRequest() { const bool q = s_quitPressed; s_quitPressed = false; return q; }
+static bool s_demoTurbo = false;
+void UiGlossyDemoTurbo() { s_demoTurbo = true; }   // screenshots: open the turbo page as "+ Turbo" does
 
 bool UiGlossyReady() {
     if (!s_tex) return false;
@@ -275,11 +290,60 @@ bool UiGlossyReady() {
 // Windows Studio: it draws its own tab bar (more pages, icons): only background and logo here.
 static bool s_externalTabs = false;
 void UiGlossySetExternalTabs(bool on) { s_externalTabs = on; }
+// Windows Studio: a sixth tab after the five shared ones (Direct aim, stage 2); the console keeps five.
+static const char* s_extraTab = nullptr;
+void UiGlossySetExtraTab(const char* label) { s_extraTab = label; }
 
 // En-tete commun a toutes les pages a onglets : fond, logo, onglets, LB/RB.
+// Xbox 360 style living background (HB, 2026-12-01: "zewe9 bash tbi3", the first try with
+// sine ribbons looked cheap). The dashboard look is light, not lines: a soft green glow that
+// breathes, wide soft light beams sweeping slowly, and soft light bubbles rising.
+// Idea from the NXE recreations on GitHub (dashx360 BladeRingBackground, pegasus-theme-npe
+// particles); own code, no asset. Drawn over the background picture, under everything else.
+static float BgHash(int i, int k) {   // stable pseudo random in [0, 1) per bubble
+    unsigned h = (unsigned)i * 374761393u + (unsigned)k * 668265263u;
+    h = (h ^ (h >> 13)) * 1274126177u;
+    return (float)((h ^ (h >> 16)) & 0xFFFF) / 65536.0f;
+}
+
+static void BgWaves() {
+    const float t = (float)ImGui::GetTime();
+    // 1. the glow: stacked discs, bottom left, breathing
+    const float gx = 170.0f + 40.0f * sinf(t * 0.11f), gy = 760.0f + 25.0f * sinf(t * 0.07f);
+    const float breathe = 0.85f + 0.15f * sinf(t * 0.4f);
+    for (int i = 0; i < 12; i++) {
+        const float r = (900.0f - i * 66.0f) * breathe;
+        s_dl->AddCircleFilled(P(gx, gy), r * s_k, Rgb(i < 8 ? 0x2E8A14 : 0x5DC21E, 7 + i), 64);
+    }
+    // 2. two wide soft light beams sweeping slowly across (no rings: they looked like a radar)
+    for (int i = 0; i < 2; i++) {
+        float c = t / (26.0f + 8.0f * i) + 0.5f * i;
+        c -= (float)(int)c;
+        const float x = -500.0f + c * 2300.0f, slant = 420.0f;
+        for (int k = 0; k < 6; k++) {
+            const float half = 150.0f - k * 24.0f;
+            s_dl->AddQuadFilled(P(x - half, -20.0f), P(x + half, -20.0f), P(x + half - slant, 740.0f), P(x - half - slant, 740.0f),
+                                Rgb(0x8EE04A, 4 + k));
+        }
+    }
+    // 3. light bubbles rising to the top right, growing then fading
+    for (int i = 0; i < 14; i++) {
+        const float life = 16.0f + 10.0f * BgHash(i, 1);
+        float c = (t + BgHash(i, 2) * life) / life;
+        c -= (float)(int)c;
+        const float x = 80.0f + 1100.0f * BgHash(i, 3) + c * 260.0f;
+        const float y = 760.0f - c * (520.0f + 260.0f * BgHash(i, 4));
+        const float r = 10.0f + c * (40.0f + 70.0f * BgHash(i, 5));
+        const int a = (int)(42.0f * sinf(3.14159f * c));
+        s_dl->AddCircleFilled(P(x, y), r * s_k, Rgb(BgHash(i, 6) < 0.6f ? 0x7FD43A : 0xE8FFD0, a), 32);
+        s_dl->AddCircleFilled(P(x, y), r * 0.6f * s_k, Rgb(0xE8FFD0, a / 2), 24);
+    }
+}
+
 static void HeaderAndTabs(int& activeTab, bool busy) {
     char buf[64];
     Img(GA_BG_PAGE_HALF, 0.0f, 0.0f);
+    BgWaves();
     ImgAt(GA_BRAND_BADGE, GL_ImgLogo);
     ImgAt(GA_BRAND_STACK, GL_ImgNom);
     {
@@ -291,19 +355,34 @@ static void HeaderAndTabs(int& activeTab, bool busy) {
     }
     // (Badges LB/RB retires le 2026-09-25, decision HB : pas de navigation
     //  manette affichee tant que la v1.3 ne gere pas vraiment les manettes.)
+    if (s_quitButton) {   // console Studio: leave with the mouse or the pad, not only Esc x2 (2026-11-30)
+        // Small cross in the top-right corner, like closing a window (HB, 2026-12-01): faint
+        // until the mouse or the pad selection is on it, so it does not draw the eye.
+        const float qs = 28.0f, qx = 1238.0f, qy = 12.0f, cx = qx + qs * 0.5f, cy = qy + qs * 0.5f, a = 6.0f;
+        Hit hq = HitRect("##gl_quit", qx, qy, qs, qs);
+        if (hq.hot) s_dl->AddCircleFilled(P(cx, cy), qs * 0.5f * s_k, Rgb(kGold), 24);
+        const ImU32 xc = hq.hot ? Rgb(0x1B2740) : Rgb(0xF2F5F8, 70);
+        s_dl->AddLine(P(cx - a, cy - a), P(cx + a, cy + a), xc, 2.5f * s_k);
+        s_dl->AddLine(P(cx - a, cy + a), P(cx + a, cy - a), xc, 2.5f * s_k);
+        if (hq.pressed) s_quitPressed = true;
+    }
     if (s_externalTabs) return;
-    ImgAt(GA_TABBAR, GL_Onglets);
     {
         const StrId tabIds[5] = { STR_GLOSSY_TAB_KBMOUSE, STR_GLOSSY_TAB_GAMES, STR_OV_TAB, STR_GLOSSY_TAB_HOWTO, STR_GLOSSY_TAB_SUPPORT };
         const float tw = GL_OngletActif.w;
-        // The tab bar texture holds four tabs: the fifth cell is drawn next to it.
-        {
-            const float x5 = GL_Onglets.x + GL_Onglets.w, y5 = GL_Onglets.y, h5 = GL_Onglets.h;
+        const int n = s_extraTab ? 6 : 5;
+        // Six tabs (Windows) end at x = 1240: the bar moves left, the logo keeps its place.
+        GlRect bar = GL_Onglets;
+        if (s_extraTab) bar.x = 1240.0f - tw * 6.0f;
+        ImgAt(GA_TABBAR, bar);
+        // The tab bar texture holds four tabs: the other cells are drawn next to it.
+        for (int c = 4; c < n; c++) {
+            const float x5 = bar.x + tw * c, y5 = bar.y, h5 = bar.h;
             s_dl->AddRectFilledMultiColor(P(x5, y5), P(x5 + tw, y5 + h5), Rgb(0x14243C), Rgb(0x14243C), Rgb(0x0B1626), Rgb(0x0B1626));
             s_dl->AddRect(P(x5, y5), P(x5 + tw, y5 + h5), Rgb(0x2C4468), 0.0f, ImDrawCornerFlags_All, 1.0f);
         }
-        for (int i = 0; i < 5; i++) {
-            const float x = GL_OngletActif.x + tw * i;
+        for (int i = 0; i < n; i++) {
+            const float x = bar.x + tw * i;
             sprintf(buf, "##gl_tab%d", i);
             Hit h = HitRect(buf, x, GL_OngletActif.y, tw, GL_OngletActif.h);
             const bool on = (activeTab == i);
@@ -312,7 +391,7 @@ static void HeaderAndTabs(int& activeTab, bool busy) {
                 Img(GA_TAB_UNDERLINE, x, GL_OngletSoulign.y);
             }
             TextFit(on ? g_fontGBodyM : g_fontGLarge, 25.0f, x + tw * 0.5f, GL_TxtOnglet0.y,
-                    Rgb(on ? kGold : (h.hot ? 0xFFFFFF : 0xD5DEE8)), Tr(tabIds[i]), tw - 14.0f);
+                    Rgb(on ? kGold : (h.hot ? 0xFFFFFF : 0xD5DEE8)), i < 5 ? Tr(tabIds[i]) : s_extraTab, tw - 14.0f);
             if (h.pressed) activeTab = i;
         }
     }
@@ -388,11 +467,12 @@ void DrawUiGlossyMapping(UiMappingModel& m, int& activeTab, float screenW, float
             ImgAt(GA_CHEVRON, *chev[d]);
             if (h.pressed) s_menu = (s_menu == d) ? -1 : d;
         }
-        // USB controllers: one chip of the same kind, shown when a pad is plugged.
-        if (m.padCount > 0) {
+        // Controllers (original Xbox 360 and USB): one chip, always shown (2026-11-28);
+        // with none plugged its dot is red and it says to plug one in.
+        {
             bool any = false;
             for (int i = 0; i < m.padCount; i++) any = any || m.pads[i].active;
-            if (PadChip(false, any)) s_menu = (s_menu == 2) ? -1 : 2;
+            if (PadChip(false, any) && m.padCount > 0) s_menu = (s_menu == 2) ? -1 : 2;
         }
 
         // Langues : drapeaux (EN FR ES PT), index du modele FR=0 EN=1 PT=2 ES=3.
@@ -524,27 +604,19 @@ void DrawUiGlossyMapping(UiMappingModel& m, int& activeTab, float screenW, float
     ImgAt(GA_TITLE_RULE_S, GL_RegleSouris);
 
     {
-        const StrId names[5] = { STR_SETTINGS_CLICK_LEFT_LABEL, STR_SETTINGS_CLICK_RIGHT_LABEL, STR_SETTINGS_CLICK_MIDDLE_LABEL,
-                                 STR_SETTINGS_WHEEL_FORWARD_LABEL, STR_SETTINGS_WHEEL_BACKWARD_LABEL };
-        int* vals[5] = { m.btnLeft, m.btnRight, m.btnMiddle, m.wheelForward, m.wheelBackward };
+        // 1.4.2: side buttons front / back in the 4th row (GL_CaseMSIDE1/2 of the layout).
+        const StrId names[7] = { STR_SETTINGS_CLICK_LEFT_LABEL, STR_SETTINGS_CLICK_RIGHT_LABEL, STR_SETTINGS_CLICK_MIDDLE_LABEL,
+                                 STR_SETTINGS_WHEEL_FORWARD_LABEL, STR_SETTINGS_WHEEL_BACKWARD_LABEL,
+                                 STR_SETTINGS_SIDE_FRONT_LABEL, STR_SETTINGS_SIDE_BACK_LABEL };
+        int* vals[7] = { m.btnLeft, m.btnRight, m.btnMiddle, m.wheelForward, m.wheelBackward, m.sideFront, m.sideBack };
         const float cw = GL_CaseMLEFT.w, ch = GL_CaseMLEFT.h;
-        const int icons[6] = { GA_M_LEFT, GA_M_RIGHT, GA_M_MID, GA_M_WUP, GA_M_WDOWN, GA_M_SIDE };
-        for (int i = 0; i < 6; i++) {
+        const int icons[7] = { GA_M_LEFT, GA_M_RIGHT, GA_M_MID, GA_M_WUP, GA_M_WDOWN, GA_M_SIDE, GA_M_SIDE };
+        for (int i = 0; i < 7; i++) {
             const float x = GL_CaseMLEFT.x + GL_MGRID_DX * (i % 2);
             const float y = GL_CaseMLEFT.y + GL_MGRID_DY * (i / 2);
             const float cy = y + ch * 0.5f;
             sprintf(buf, "##gl_mbtn%d", i);
             Hit h = HitRect(buf, x, y, cw, ch);
-            if (i == 5) {
-                // Boutons lateraux : pas encore geres par le plugin - case
-                // visible mais attenuee, l'info-bulle dit pourquoi.
-                Img(GA_MCELL_S_ADD, x, y, h.hot ? 200 : 130);
-                Img(GA_M_SIDE, x + 12.0f, cy - AssetH(GA_M_SIDE) * 0.5f, h.hot ? 220 : 120);
-                sprintf(buf, "+  %s", Tr(STR_GLOSSY_ADD));
-                Text(g_fontGBody, 24.0f, x + 82.0f, cy, Rgb(0xC3CFDC, h.hot ? 230 : 140), buf, AL_M, cw - 56.0f);
-                if (h.hot) ImGui::SetTooltip("%s", Tr(STR_UI_EXTRA_BUTTONS_SOON));
-                continue;
-            }
             Img(h.hot ? GA_MCELL_S_F : GA_MCELL_S, x, y);
             Img(icons[i], x + 12.0f, cy - AssetH(icons[i]) * 0.5f);
             Text(g_fontGBody, 26.0f, x + 50.0f, cy, Rgb(h.hot ? kGold : kTxt3), "\xE2\x80\xBA", AL_M);   // "â€º"
@@ -574,7 +646,7 @@ void DrawUiGlossyMapping(UiMappingModel& m, int& activeTab, float screenW, float
     }
 
     // Curseurs sensibilite / zone morte + inversion Y
-    ImgAt(GA_GROUP_SLIDERS, GL_GroupeCurseurs);
+    SlidersPanel(GL_GroupeCurseurs.x, GL_GroupeCurseurs.y, 120.0f, GL_GroupeCurseurs.h - 120.0f);   // shortened, 1.4.2
     {
         // Quatre rangees (2026-09-26) : sensibilite, zone morte, anti-zone
         // morte horizontale | verticale (Rail2 coupe en deux), lissage.
@@ -788,6 +860,7 @@ void PageFrame(int iconAsset, const char* title, float screenW) {
     s_dl = ImGui::GetWindowDrawList();
     s_blockHits = false;
     Img(GA_BG_PAGE_HALF, 0.0f, 0.0f);
+    BgWaves();
     ImgAt(GA_BRAND_BADGE, GL_ImgLogo);
     ImgAt(GA_BRAND_STACK, GL_ImgNom);
     {
@@ -1223,11 +1296,18 @@ void DrawUiGlossyGames(GlossyGamesModel& gm, int& activeTab, float screenW, floa
         const StrId names[4] = { STR_STICKS_DEFAULT, STR_STICKS_SOUTHPAW, STR_STICKS_LEGACY, STR_STICKS_LEGACY_SP };
         sprintf(buf, "%s  \xE2\x80\xBA", Tr(names[v]));
         const float bw = TextW(g_fontGBody, 21.0f, buf) + 22.0f;
-        Hit h = HitRect("##gm_sticks", sx, sy, bw < sw ? bw : sw, 30.0f);
+        // Mouse method chip (1.4.2) on the right of this row, unless a learned camera sits there.
+        const bool methodChip = !gm.camState && gm.gimxMode;
+        const bool gimxOn = methodChip && *gm.gimxMode == 2;   // GIMX_MODE_ON (mapping.h)
+        char mbuf[64];
+        sprintf(mbuf, "%s  \xE2\x80\xBA", gimxOn ? "GIMX" : Tr(STR_GAMES_METHOD_CLASSIC));
+        const float mw = TextW(g_fontGBody, 21.0f, mbuf) + 22.0f;
+        const float sMax = methodChip ? sw - mw - 10.0f : sw;
+        Hit h = HitRect("##gm_sticks", sx, sy, bw < sMax ? bw : sMax, 30.0f);
         const bool isStd = (v == 0);
-        s_dl->AddRect(P(sx, sy), P(sx + (bw < sw ? bw : sw), sy + 30.0f), Rgb(isStd ? 0x4C6079 : kGold, h.hot ? 230 : 170),
+        s_dl->AddRect(P(sx, sy), P(sx + (bw < sMax ? bw : sMax), sy + 30.0f), Rgb(isStd ? 0x4C6079 : kGold, h.hot ? 230 : 170),
                       4.0f * s_k, ImDrawCornerFlags_All, 1.2f);
-        Text(g_fontGBody, 21.0f, sx + 11.0f, sy + 15.0f, Rgb(h.hot ? kGold : (isStd ? kTxt : kGold)), buf, AL_L, sw - 14.0f);
+        Text(g_fontGBody, 21.0f, sx + 11.0f, sy + 15.0f, Rgb(h.hot ? kGold : (isStd ? kTxt : kGold)), buf, AL_L, sMax - 14.0f);
         if (h.hot) ImGui::SetTooltip("%s", Tr(STR_GAMES_STICKS_TIP));
         if (h.pressed) { *gm.stickLayout = (v + 1) % 4; gm.reqSave = true; }
         if (h.rclick)  { *gm.stickLayout = (v + 3) % 4; gm.reqSave = true; }
@@ -1247,6 +1327,15 @@ void DrawUiGlossyGames(GlossyGamesModel& gm, int& activeTab, float screenW, floa
                 if (confirming) { gm.reqDeleteCam = true; s_camConfirm = -1.0; }
                 else s_camConfirm = now + 3.0;
             }
+        } else if (methodChip) {
+            const float mx = sx + sw - mw;
+            Text(g_fontGSmall, 19.0f, sx + sw, sy - 14.0f, Rgb(kTxt3), Tr(STR_GAMES_METHOD), AL_R);
+            Hit m = HitRect("##gm_method", mx, sy, mw, 30.0f);
+            s_dl->AddRect(P(mx, sy), P(mx + mw, sy + 30.0f), Rgb(gimxOn ? kGold : 0x4C6079, m.hot ? 230 : 170),
+                          4.0f * s_k, ImDrawCornerFlags_All, 1.2f);
+            Text(g_fontGBody, 21.0f, mx + 11.0f, sy + 15.0f, Rgb(m.hot || gimxOn ? kGold : kTxt), mbuf, AL_L, mw - 14.0f);
+            if (m.hot) ImGui::SetTooltip("%s", Tr(STR_GAMES_METHOD_TIP));
+            if (m.pressed || m.rclick) { *gm.gimxMode = gimxOn ? 1 : 2; gm.reqSave = true; }   // classic <-> GIMX
         }
     }
 
@@ -1256,7 +1345,13 @@ void DrawUiGlossyGames(GlossyGamesModel& gm, int& activeTab, float screenW, floa
     float ry = cy + ch + 20.0f;
     const float rx = px + 20.0f;
     const float pitch = 48.0f;
-    if (gm.sensitivity) {
+    // GIMX rows (1.4.2): same rails, values in GIMX's units (8-bit stick steps, counts per 10 ms).
+    const bool gimxRows = !gm.camState && gm.gimxMode && *gm.gimxMode == 2 && gm.gimxDz && gm.gimxMultX &&
+                          gm.gimxMultY && gm.gimxExp && gm.gimxFilter && gm.gimxBuffer;
+    if (gimxRows) {
+        if (SliderRow("##gm_gdz", Tr(STR_GIMX_DZ), rx, ry, gm.gimxDz, 0.0f, 127.0f, 1.0f, "%.0f")) gm.reqSave = true;
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", Tr(STR_GIMX_DZ_TIP));
+    } else if (gm.sensitivity) {
         float v = (float)*gm.sensitivity;
         if (SliderRow("##gm_sens", Tr(STR_SETTINGS_SENSITIVITY_LABEL), rx, ry, &v, 1000.0f, 30000.0f, 50.0f, "%.0f")) gm.reqSave = true;
         *gm.sensitivity = (int)v;
@@ -1271,6 +1366,27 @@ void DrawUiGlossyGames(GlossyGamesModel& gm, int& activeTab, float screenW, floa
         if (h.pressed) { *gm.invertY = !*gm.invertY; gm.reqSave = true; }
     }
     ry += pitch;
+    if (gimxRows) {
+        Text(g_fontGBody, 24.0f, rx, ry, Rgb(0xF2F5F8), Tr(STR_GIMX_SPEED));
+        const float hw = 108.0f;
+        if (SliderRowW("##gm_gmx", "H", rx, ry, hw, gm.gimxMultX, 0.1f, 20.0f, 0.05f, "%.2f", false)) gm.reqSave = true;
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", Tr(STR_GIMX_SPEED_TIP));
+        if (SliderRowW("##gm_gmy", "V", rx + hw + 84.0f, ry, hw, gm.gimxMultY, 0.1f, 20.0f, 0.05f, "%.2f", false)) gm.reqSave = true;
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", Tr(STR_GIMX_SPEED_TIP));
+        ry += pitch;
+        if (SliderRow("##gm_gexp", Tr(STR_GIMX_CURVE), rx, ry, gm.gimxExp, 0.1f, 3.0f, 0.01f, "%.2f")) gm.reqSave = true;
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", Tr(STR_GIMX_CURVE_TIP));
+        ry += pitch;
+        float fp = *gm.gimxFilter * 100.0f;   // shown in percent
+        if (SliderRow("##gm_gfil", Tr(STR_GIMX_FILTER), rx, ry, &fp, 0.0f, 95.0f, 5.0f, "%.0f %%")) gm.reqSave = true;
+        *gm.gimxFilter = fp / 100.0f;
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", Tr(STR_GIMX_FILTER_TIP));
+        ry += pitch;
+        float bf = (float)*gm.gimxBuffer;
+        if (SliderRow("##gm_gbuf", Tr(STR_GIMX_BUFFER), rx, ry, &bf, 1.0f, 16.0f, 1.0f, "%.0f")) gm.reqSave = true;
+        *gm.gimxBuffer = (int)(bf + 0.5f);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", Tr(STR_GIMX_BUFFER_TIP));
+    } else {
     if (gm.deadzone) {
         float v = (float)*gm.deadzone;
         if (SliderRow("##gm_dz", Tr(STR_SETTINGS_DEADZONE_LABEL), rx, ry, &v, 0.0f, 10000.0f, 50.0f, "%.0f")) gm.reqSave = true;
@@ -1308,6 +1424,7 @@ void DrawUiGlossyGames(GlossyGamesModel& gm, int& activeTab, float screenW, floa
         if (v > 0.97f && v < 1.03f) { *gm.curveType = 0; *gm.curveExp = 1.0f; }
         else { *gm.curveType = 1; *gm.curveExp = v; }
     }
+    }   // classic rows
 
     // boutons : Enregistrer (explicite) + Supprimer le profil (si le jeu en a un)
     const float by = py + 492.0f - 56.0f;
@@ -1361,6 +1478,71 @@ void StepNumber(float cx, float cy, int n) {
 
 } // namespace
 
+static bool s_reportReq = false;   // "Send a report" pressed on How it works (main.cpp takes it)
+bool UiGlossyTakeReportRequest() { const bool r = s_reportReq; s_reportReq = false; return r; }
+static int s_htTopic = 0;
+void UiGlossyHowToTopic(int t) { if (t >= 0 && t < 5) s_htTopic = t; }   // screenshots
+
+// Drawn icon of a How it works topic, centred on (cx, cy), r = half size.
+static void HtIcon(int topic, float cx, float cy, float r, ImU32 col) {
+    const float k = s_k;
+    if (topic == 0) {          // start: play
+        s_dl->AddTriangleFilled(P(cx - r * 0.45f, cy - r * 0.6f), P(cx - r * 0.45f, cy + r * 0.6f), P(cx + r * 0.6f, cy), col);
+    } else if (topic == 1) {   // pages: four tiles
+        const float g = r * 0.12f, q = r * 0.52f;
+        for (int i = 0; i < 4; i++) {
+            const float x0 = cx + ((i & 1) ? g : -g - q), y0 = cy + ((i & 2) ? g : -g - q);
+            s_dl->AddRectFilled(P(x0, y0), P(x0 + q, y0 + q), col, 2.0f * k);
+        }
+    } else if (topic == 2) {   // in game: a key cap
+        s_dl->AddRect(P(cx - r * 0.7f, cy - r * 0.55f), P(cx + r * 0.7f, cy + r * 0.55f), col, 5.0f * k, ImDrawCornerFlags_All, 2.0f * k);
+        Text(g_fontGBodyM, r * 0.9f, cx, cy, col, "F9", AL_M);
+    } else if (topic == 3) {   // game profiles: a cover with its badge
+        s_dl->AddRect(P(cx - r * 0.45f, cy - r * 0.65f), P(cx + r * 0.45f, cy + r * 0.65f), col, 3.0f * k, ImDrawCornerFlags_All, 2.0f * k);
+        s_dl->AddRectFilled(P(cx - r * 0.3f, cy + r * 0.15f), P(cx + r * 0.3f, cy + r * 0.45f), col, 2.0f * k);
+        s_dl->AddCircleFilled(P(cx + r * 0.45f, cy - r * 0.65f), r * 0.22f, Rgb(kGold), 12);
+    } else {                   // problems: question mark
+        Text(g_fontGTitle, r * 2.6f, cx, cy, col, "?", AL_M);
+    }
+}
+
+// Icon disc of a topic tile: dark green, ring green (gold when chosen).
+static void HtBadge(int topic, float cx, float cy, bool sel) {
+    s_dl->AddCircleFilled(P(cx, cy), 24.0f * s_k, Rgb(sel ? 0x2A3A14 : 0x12301A), 32);
+    s_dl->AddCircle(P(cx, cy), 24.0f * s_k, Rgb(sel ? kGold : 0x5DC21E), 32, 2.0f * s_k);
+    HtIcon(topic, cx, cy, 14.0f, Rgb(sel ? kGold : 0xEAF7DE));
+}
+
+// Paragraphs separated by a blank line, each with a bullet: a numbered disc when the
+// paragraph starts with "N. " (the "N. " is not drawn), a small green diamond otherwise.
+static void HtParas(const char* text, float x, float y, float w, float size) {
+    const char* p = text;
+    char buf[1200];
+    while (p && *p) {
+        const char* e = strstr(p, "\n\n");
+        const size_t n = e ? (size_t)(e - p) : strlen(p);
+        size_t m = n < sizeof(buf) - 1 ? n : sizeof(buf) - 1;
+        memcpy(buf, p, m); buf[m] = 0;
+        const char* body = buf;
+        const float by = y + size * 0.55f;
+        if (buf[0] >= '1' && buf[0] <= '9' && buf[1] == '.' && buf[2] == ' ') {
+            s_dl->AddCircleFilled(P(x + 12.0f, by), 13.0f * s_k, Rgb(0x2A2410), 20);
+            s_dl->AddCircle(P(x + 12.0f, by), 13.0f * s_k, Rgb(kGold), 20, 1.4f * s_k);
+            char d[2] = { buf[0], 0 };
+            Text(g_fontGBodyM, 18.0f, x + 12.0f, by, Rgb(kGold), d, AL_M);
+            body = buf + 3;
+        } else {
+            const float d = 5.0f;
+            s_dl->AddQuadFilled(P(x + 12.0f, by - d), P(x + 12.0f + d, by), P(x + 12.0f, by + d), P(x + 12.0f - d, by), Rgb(0x5DC21E));
+        }
+        y += TextWrap(g_fontGBody, size, x + 34.0f, y, w - 34.0f, Rgb(kTxt), body) + size * 0.7f;
+        p = e ? e + 2 : 0;
+    }
+}
+
+// Five topics on the left, the explanation of the chosen one on the right (HB, 2026-12-01:
+// "detailed, simple, nothing forgotten", and the Profiles page finally explained). Mouse:
+// click a topic. Pad: up / down moves through the topics, the right side follows.
 void DrawUiGlossyHowTo(int& activeTab, float screenW, float screenH) {
     (void)screenH;
     s_k  = screenW / 1280.0f;
@@ -1370,80 +1552,84 @@ void DrawUiGlossyHowTo(int& activeTab, float screenW, float screenH) {
 
     const GlRect& bar = GL_BarreInfo;
     ImgAt(GA_BAR_INFO, bar);
-    Text(g_fontGBody, 24.0f, bar.x + bar.w * 0.5f, bar.y + bar.h * 0.5f, Rgb(kTxt), Tr(STR_HT_INTRO), AL_M, bar.w - 40.0f);
+    Text(g_fontGBody, 24.0f, bar.x + bar.w * 0.5f, bar.y + bar.h * 0.5f, Rgb(kTxt), Tr(STR_HT2_INTRO), AL_M, bar.w - 40.0f);
 
-    // --- quatre etapes --------------------------------------------------------
-    const StrId titles[4] = { STR_HT_S1_T, STR_HT_S2_T, STR_HT_S3_T, STR_HT_S4_T };
-    const StrId texts[4]  = { STR_HT_S1, STR_HT_S2, STR_HT_S3, STR_HT_S4 };
-    for (int i = 0; i < 4; i++) {
-        const float x = 44.0f, y = 156.0f + i * 121.0f, w = 752.0f, h = 112.0f;
+    int& s_topic = s_htTopic;
+    const StrId tT[5] = { STR_HT2_T1, STR_HT2_T2, STR_HT2_T3, STR_HT2_T4, STR_HT2_T5 };
+    const StrId tS[5] = { STR_HT2_S1, STR_HT2_S2, STR_HT2_S3, STR_HT2_S4, STR_HT2_S5 };
+    char id[24];
+    for (int i = 0; i < 5; i++) {
+        const float x = 44.0f, y = 152.0f + i * 106.0f, w = 330.0f, h = 96.0f;
+        sprintf(id, "##ht_t%d", i);
+        Hit hh = HitRect(id, x, y, w, h);
+        if (hh.pressed || (ImGui::IsItemFocused() && ImGui::GetIO().NavVisible)) s_topic = i;
+        const bool sel = (s_topic == i);
         Card(x, y, w, h);
-        StepNumber(x + 36.0f, y + h * 0.5f, i + 1);
-        // illustration
-        const float ix = x + 70.0f, icy = y + h * 0.5f;
-        if (i == 0) {
-            Img(GA_ICON_KB, ix, icy - AssetH(GA_ICON_KB) * 0.5f);
-            Img(GA_ICON_MS, ix + 46.0f, icy - AssetH(GA_ICON_MS) * 0.5f);
-        } else if (i == 1) {
-            Img(GA_K_W, ix, icy - 30.0f);
-            Img(GA_K_A, ix + 34.0f, icy + 2.0f);
-            Img(GA_KP_A_S, ix + 40.0f, icy - 28.0f);
-        } else if (i == 2) {
-            ImgScaled(GA_PG_MEASURE, ix, icy - 24.0f, 66.0f, 48.0f);
-        } else {
-            // mini pochette
-            s_dl->AddRectFilledMultiColor(P(ix + 12.0f, icy - 30.0f), P(ix + 56.0f, icy + 30.0f),
-                IM_COL32(60, 120, 60, 255), IM_COL32(60, 120, 60, 255), IM_COL32(20, 40, 25, 255), IM_COL32(20, 40, 25, 255));
-            s_dl->AddRect(P(ix + 12.0f, icy - 30.0f), P(ix + 56.0f, icy + 30.0f), Rgb(kGold, 200), 3.0f * s_k, ImDrawCornerFlags_All, 1.2f);
-            s_dl->AddCircleFilled(P(ix + 50.0f, icy - 24.0f), 5.0f * s_k, Rgb(kGold));
-        }
-        const float tx = x + 160.0f, tw = w - 180.0f;
-        Text(g_fontGTitle, 30.0f, tx, y + 26.0f, Rgb(0xF2F5F8), Tr(titles[i]));
-        TextWrap(g_fontGBody, 22.0f, tx, y + 46.0f, tw, Rgb(kTxt2), Tr(texts[i]));
+        if (sel || hh.hot)
+            s_dl->AddRect(P(x, y), P(x + w, y + h), Rgb(kGold, sel ? 255 : 140), 6.0f * s_k, ImDrawCornerFlags_All, sel ? 2.0f : 1.2f);
+        HtBadge(i, x + 38.0f, y + h * 0.5f, sel);
+        Text(g_fontGTitle, 26.0f, x + 76.0f, y + 32.0f, Rgb(sel ? kGold : 0xF2F5F8), Tr(tT[i]), AL_L, w - 88.0f);
+        TextWrap(g_fontGSmall, 18.0f, x + 76.0f, y + 50.0f, w - 88.0f, Rgb(kTxt3), Tr(tS[i]));
     }
 
-    // --- en jeu + depannage (colonne droite) -----------------------------------
-    const float px = 816.0f, py = 150.0f, pw = 420.0f;
-    Img(GA_GAMES_PANEL, px, py);
-    float y = py + 20.0f;
-    const float x = px + 20.0f, w = pw - 40.0f;
-    Text(g_fontGTitle, 30.0f, x, y + 10.0f, Rgb(kGold), Tr(STR_HT_INGAME));
-    y += 36.0f;
-    // liaison rapide : BACK + START
-    Img(GA_KP_BACK_S, x, y);
-    Text(g_fontGBodyM, 24.0f, x + AssetW(GA_KP_BACK_S) + 12.0f, y + AssetH(GA_KP_BACK_S) * 0.5f, Rgb(kTxt), "+", AL_M);
-    Img(GA_KP_START_S, x + AssetW(GA_KP_BACK_S) + 24.0f, y);
-    Text(g_fontGBodyM, 22.0f, x + AssetW(GA_KP_BACK_S) + AssetW(GA_KP_START_S) + 36.0f, y + AssetH(GA_KP_BACK_S) * 0.5f,
-         Rgb(0xF2F5F8), Tr(STR_HOWTO_QUICKBIND_HEADER), AL_L, w - AssetW(GA_KP_BACK_S) - AssetW(GA_KP_START_S) - 36.0f);
-    y += AssetH(GA_KP_BACK_S) + 8.0f;
-    y += TextWrap(g_fontGBody, 19.0f, x, y, w, Rgb(kTxt2), Tr(STR_HOWTO_QUICKBIND_TEXT)) + 10.0f;
-    // F9
-    Img(GA_K_F9, x, y);
-    Text(g_fontGBodyM, 22.0f, x + AssetW(GA_K_F9) + 12.0f, y + AssetH(GA_K_F9) * 0.5f, Rgb(0xF2F5F8), Tr(STR_HOWTO_F9_HEADER), AL_L,
-         w - AssetW(GA_K_F9) - 12.0f);
-    y += AssetH(GA_K_F9) + 8.0f;
-    y += TextWrap(g_fontGBody, 19.0f, x, y, w, Rgb(kTxt2), Tr(STR_HOWTO_F9_TEXT)) + 8.0f;
-    // reglages en jeu F5..F11 (2026-09-25) : six touches en ligne + une phrase
-    {
-        // Titre, puis les touches F1..F8, F10, F11 (2026-09-26 : F1-F4 ajoutees)
-        Text(g_fontGBodyM, 22.0f, x, y + 10.0f, Rgb(0xF2F5F8), Tr(STR_HT_LIVE_T), AL_L, w);
-        y += 24.0f;
-        const int keys[10] = { GA_K_F1, GA_K_F2, GA_K_F3, GA_K_F4, GA_K_F5, GA_K_F6, GA_K_F7, GA_K_F8, GA_K_F10, GA_K_F11 };
-        float kx = x;
-        for (int i = 0; i < 10; i++) {
-            Img(keys[i], kx, y);
-            kx += AssetW(keys[i]) + ((i % 2) ? 8.0f : 2.0f);
+    const float px = 394.0f, py = 152.0f, pw = 842.0f, ph = 520.0f;
+    Card(px, py, pw, ph);
+    const float x = px + 30.0f, w = pw - 60.0f;
+    float y = py + 34.0f;
+    HtIcon(s_topic, px + pw - 70.0f, py + 62.0f, 40.0f, Rgb(0x5DC21E, 70));
+    HtBadge(s_topic, x + 22.0f, y, true);
+    Text(g_fontGTitle, 34.0f, x + 58.0f, y, Rgb(kGold), Tr(tT[s_topic]), AL_L, w - 160.0f);
+    y += 30.0f;
+    s_dl->AddRectFilledMultiColor(P(x, y), P(x + w * 0.6f, y + 2.0f), Rgb(0x5DC21E, 200), Rgb(0x5DC21E, 0), Rgb(0x5DC21E, 0), Rgb(0x5DC21E, 200));
+    y += 14.0f;
+    const float btnX = px + pw - 264.0f, btnY = py + ph - 58.0f;
+
+    if (s_topic == 0) {
+        HtParas(Tr(STR_HT2_B1), x, y, w, 23.0f);
+        if (PgButton("##ht_go0", btnX, btnY, false, Tr(STR_HT2_GO_KM), true)) activeTab = 0;
+    } else if (s_topic == 1) {
+        // One row per page; "Open" goes there (the controller page is reached from Keyboard & mouse).
+        const StrId rt[5] = { STR_HT2_P_KM_T, STR_HT2_P_PROF_T, STR_HT2_P_OV_T, STR_HT2_P_PAD_T, STR_HT2_P_SUP_T };
+        const StrId rd[5] = { STR_HT2_P_KM, STR_HT2_P_PROF, STR_HT2_P_OV, STR_HT2_P_PAD, STR_HT2_P_SUP };
+        const int   to[5] = { 0, 1, 2, 0, 4 };
+        y += 6.0f;
+        for (int i = 0; i < 5; i++) {
+            const float ry = y + i * 86.0f;
+            if (i) s_dl->AddLine(P(x, ry - 8.0f), P(x + w, ry - 8.0f), Rgb(0x2C3B4F), 1.0f);
+            Text(g_fontGBodyM, 24.0f, x, ry + 12.0f, Rgb(0xF2F5F8), Tr(rt[i]), AL_L, w - 170.0f);
+            TextWrap(g_fontGSmall, 20.0f, x, ry + 28.0f, w - 170.0f, Rgb(kTxt2), Tr(rd[i]));
+            const float bw = 140.0f, bh = 40.0f, bx = x + w - bw, by = ry + 12.0f;
+            sprintf(id, "##ht_open%d", i);
+            Hit hb = HitRect(id, bx, by, bw, bh);
+            s_dl->AddRectFilled(P(bx, by), P(bx + bw, by + bh), hb.hot ? Rgb(kGold) : Rgb(0x2A3A50), 8.0f * s_k);
+            Text(g_fontGBodyM, 22.0f, bx + bw * 0.5f, by + bh * 0.5f, Rgb(hb.hot ? 0x1B2740 : 0xF2F5F8), Tr(STR_HT2_OPEN), AL_M, bw - 12.0f);
+            if (hb.pressed) activeTab = to[i];
         }
-        y += AssetH(GA_K_F5) + 8.0f;
-        y += TextWrap(g_fontGBody, 19.0f, x, y, w, Rgb(kTxt2), Tr(STR_HT_LIVE)) + 8.0f;
+    } else if (s_topic == 2) {
+        // Shortcut chip, then what it does.
+        const char* keys[10] = { "BACK + START", "F5 / F6", "F10 / F11", "F7 / F8   F3 / F4", "F1 / F2", "F9", "F12",
+                                 "Windows", "Windows + I", Tr(STR_HT2_K_SCROLL) };
+        const StrId what[10] = { STR_HT2_K_QB, STR_HT2_K_SENS, STR_HT2_K_DZ, STR_HT2_K_ADZ, STR_HT2_K_SM,
+                                 STR_HT2_K_F9, STR_HT2_K_F12, STR_HT2_K_WIN, STR_HT2_K_WINI, STR_HT2_K_PLAYERS };
+        y += 4.0f;
+        const float chipW = 200.0f;
+        for (int i = 0; i < 10; i++) {
+            const float cy = y + 18.0f;
+            s_dl->AddRectFilled(P(x, cy - 15.0f), P(x + chipW, cy + 15.0f), Rgb(0x1C2838), 6.0f * s_k);
+            s_dl->AddRect(P(x, cy - 15.0f), P(x + chipW, cy + 15.0f), Rgb(0x4A5E78), 6.0f * s_k, ImDrawCornerFlags_All, 1.0f);
+            Text(g_fontGBodyM, 20.0f, x + chipW * 0.5f, cy, Rgb(kGold), keys[i], AL_M, chipW - 10.0f);
+            const float th = TextWrap(g_fontGBody, 20.0f, x + chipW + 18.0f, cy - 11.0f, w - chipW - 18.0f, Rgb(kTxt), Tr(what[i]));
+            y += (th > 30.0f ? th + 10.0f : 34.0f);
+        }
+        TextWrap(g_fontGSmall, 18.0f, x, y + 6.0f, w, Rgb(kTxt3), Tr(STR_HT2_K_FOOT));
+    } else if (s_topic == 3) {
+        HtParas(Tr(STR_HT2_B4), x, y, w, 21.0f);
+        if (PgButton("##ht_go3", btnX, btnY, false, Tr(STR_HT2_GO_PROF), true)) activeTab = 1;
+    } else {
+        HtParas(Tr(STR_HT2_B5), x, y, w, 21.0f);
+        if (PgButton("##ht_rep", btnX, btnY, false, Tr(STR_HT2_SEND_REPORT), true)) s_reportReq = true;
+        if (PgButton("##ht_go4", btnX - 250.0f, btnY, false, Tr(STR_HT2_GO_KM))) activeTab = 0;
     }
-    // depannage
-    s_dl->AddLine(P(x, y), P(x + w, y), Rgb(0x2C3B4F), 1.0f);
-    y += 10.0f;
-    Img(GA_PG_GEAR, x, y - 2.0f);
-    Text(g_fontGBodyM, 22.0f, x + 44.0f, y + 16.0f, Rgb(0xF2F5F8), Tr(STR_HT_HELP_T));
-    y += 42.0f;
-    TextWrap(g_fontGSmall, 18.0f, x, y, w, Rgb(kTxt3), Tr(STR_HT_HELP));
 }
 
 // ============================================================================
@@ -1780,6 +1966,68 @@ void DrawUiGlossyToast(const char* msg, float alpha, float screenW, float screen
     Text(g_fontGBodyM, 24.0f, 640.0f, y + h * 0.5f, Rgb(kTxt, a), msg, AL_M);
 }
 
+// Two-button question over a dimmed page (2026-11-30, quit). 0 = nothing yet, 1 = yes, 2 = no.
+int DrawUiGlossyConfirm(const char* title, const char* text, const char* yes, const char* no, float screenW, float screenH) {
+    (void)screenH;
+    s_k  = screenW / 1280.0f;
+    s_dl = ImGui::GetWindowDrawList();
+    if (Has(GA_BG_PAGE_HALF))
+        s_dl->AddImage(s_tex[GA_BG_PAGE_HALF].tex, P(0, 0), P(1280, 720));
+    s_dl->AddRectFilled(P(0.0f, 0.0f), P(1280.0f, 720.0f), IM_COL32(6, 10, 18, 200));
+    const float x = 270.0f, y = 200.0f, w = 740.0f, h = 320.0f;
+    s_dl->AddRectFilled(P(x, y), P(x + w, y + h), Rgb(0x16202E), 14.0f * s_k);
+    s_dl->AddRect(P(x, y), P(x + w, y + h), Rgb(kGold), 14.0f * s_k, ImDrawCornerFlags_All, 2.0f);
+    Text(g_fontGTitle, 34.0f, x + 32.0f, y + 44.0f, Rgb(kGold), title, AL_L, w - 64.0f);
+    TextWrap(g_fontGBody, 22.0f, x + 32.0f, y + 86.0f, w - 64.0f, Rgb(kTxt), text);
+    const char* labels[2] = { yes, no };
+    const char* ids[2] = { "##cf_yes", "##cf_no" };
+    const float bw = 260.0f, bh = 52.0f, gap = 20.0f, by = y + h - bh - 26.0f;
+    int choice = 0;
+    for (int i = 0; i < 2; i++) {
+        const float bx = x + w - 28.0f - (2 - i) * bw - (1 - i) * gap;
+        Hit hb = HitRect(ids[i], bx, by, bw, bh);
+        if (i == 0) ImGui::SetItemDefaultFocus();
+        s_dl->AddRectFilled(P(bx, by), P(bx + bw, by + bh), hb.hot ? Rgb(kGold) : Rgb(i == 0 ? 0x3A4E6A : 0x2A3A50), 10.0f * s_k);
+        Text(g_fontGBodyM, 24.0f, bx + bw * 0.5f, by + bh * 0.5f, Rgb(hb.hot ? 0x1B2740 : 0xF2F5F8), labels[i], AL_M, bw - 16.0f);
+        if (hb.pressed) choice = i + 1;
+    }
+    return choice;
+}
+
+// Problem report page (2026-11-30): the plugin noted a problem (X360Remap_report_pending.txt),
+// the tester reads what would be sent and chooses. 0 = nothing yet, 1 = send, 2 = later, 3 = never ask.
+int DrawUiGlossyReport(const char* problemLine, float screenW, float screenH) {
+    (void)screenH;
+    s_k  = screenW / 1280.0f;
+    s_dl = ImGui::GetWindowDrawList();
+    if (Has(GA_BG_PAGE_HALF))
+        s_dl->AddImage(s_tex[GA_BG_PAGE_HALF].tex, P(0, 0), P(1280, 720));
+    s_dl->AddRectFilled(P(0.0f, 0.0f), P(1280.0f, 720.0f), IM_COL32(6, 10, 18, 200));
+    const float x = 170.0f, y = 150.0f, w = 940.0f, h = 410.0f;   // fits 3 lines of text in every language
+    s_dl->AddRectFilled(P(x, y), P(x + w, y + h), Rgb(0x16202E), 14.0f * s_k);
+    s_dl->AddRect(P(x, y), P(x + w, y + h), Rgb(kGold), 14.0f * s_k, ImDrawCornerFlags_All, 2.0f);
+    Text(g_fontGTitle, 34.0f, x + 32.0f, y + 44.0f, Rgb(kGold), Tr(STR_REPORT_T), AL_L, w - 64.0f);
+    const float th = TextWrap(g_fontGBody, 22.0f, x + 32.0f, y + 86.0f, w - 64.0f, Rgb(kTxt), Tr(STR_REPORT_TEXT));
+    const float by0 = y + 86.0f + th + 22.0f;
+    s_dl->AddRectFilled(P(x + 32.0f, by0), P(x + w - 32.0f, by0 + 76.0f), Rgb(0x0B121C), 8.0f * s_k);
+    TextWrap(g_fontGSmall, 18.0f, x + 46.0f, by0 + 12.0f, w - 92.0f, Rgb(kTxt2), problemLine && problemLine[0] ? problemLine : "-");
+
+    const StrId labels[3] = { STR_REPORT_SEND, STR_REPORT_LATER, STR_REPORT_NEVER };
+    const char* ids[3] = { "##rep_send", "##rep_later", "##rep_never" };
+    const float bw = 270.0f, bh = 52.0f, gap = 20.0f, by = y + h - bh - 26.0f;
+    int choice = 0;
+    for (int i = 0; i < 3; i++) {
+        const float bx = x + w - 28.0f - (3 - i) * bw - (2 - i) * gap;
+        Hit hb = HitRect(ids[i], bx, by, bw, bh);
+        if (i == 0) ImGui::SetItemDefaultFocus();   // the pad starts on "Send"
+        const ImU32 fill = hb.hot ? Rgb(kGold) : (i == 0 ? Rgb(0x3A4E6A) : Rgb(0x2A3A50));
+        s_dl->AddRectFilled(P(bx, by), P(bx + bw, by + bh), fill, 10.0f * s_k);
+        Text(g_fontGBodyM, 24.0f, bx + bw * 0.5f, by + bh * 0.5f, Rgb(hb.hot ? 0x1B2740 : 0xF2F5F8), Tr(labels[i]), AL_M, bw - 16.0f);
+        if (hb.pressed) choice = i + 1;
+    }
+    return choice;
+}
+
 
 // ============================================================================
 // PAGE AFFICHAGE EN JEU (2026-11-01) : apercu a gauche, reglages a droite.
@@ -1889,6 +2137,7 @@ void UiGlossyHeader(int& activeTab, float screenW) {
     HeaderAndTabs(activeTab, false);
 }
 
+static bool s_ovStatsPage = false;   // the info panel options are open
 void DrawUiGlossyOverlay(GlossyOverlayModel& om, int& activeTab, float screenW, float screenH) {
     (void)screenH;
     s_k  = screenW / 1280.0f;
@@ -1932,89 +2181,144 @@ void DrawUiGlossyOverlay(GlossyOverlayModel& om, int& activeTab, float screenW, 
     {
         float x = vx;
         if (OvChip("##ov_cs", x, y, Tr(STR_OV_C_STATS), s.showStats)) s.showStats = !s.showStats;
+        x += OvChipW(Tr(STR_OV_C_STATS)) + 8.0f;
+        // The info panel options take the place of the rows below (the card has no room for both).
+        if (OvChip("##ov_cso", x, y, Tr(s_ovStatsPage ? STR_OV_ST_BACK : STR_OV_ST_OPTS), s_ovStatsPage)) s_ovStatsPage = !s_ovStatsPage;
     }
     y += 42.0f;
-    OvLabel(lx, y + 16.0f, Tr(STR_OV_HELP), 0);
-    {
-        float x = vx;
-        const bool none = !s.showKeys && !s.showPad;
-        if (OvChip("##ov_h0", x, y, Tr(STR_OV_H_NONE), none)) s.showKeys = s.showPad = false;
-        x += OvChipW(Tr(STR_OV_H_NONE)) + 8.0f;
-        if (OvChip("##ov_h1", x, y, Tr(STR_OV_C_KEYS), s.showKeys)) { s.showKeys = true; s.showPad = false; }
-        x += OvChipW(Tr(STR_OV_C_KEYS)) + 8.0f;
-        if (OvChip("##ov_h2", x, y, Tr(STR_OV_C_PAD), s.showPad)) { s.showPad = true; s.showKeys = false; }
-    }
-    y += 42.0f;
-
-    // Theme: five chips, wrapped if they overflow
-    OvLabel(lx, y + 16.0f, Tr(STR_OV_THEME), 0);
-    {
-        const StrId names[5] = { STR_OV_TH0, STR_OV_TH1, STR_OV_TH2, STR_OV_TH3, STR_OV_TH4 };
-        const int cur = OverlayThemeOf(s);
-        float x = vx, yy = y;
-        for (int i = 0; i < 5; i++) {
-            const float w = OvChipW(Tr(names[i]));
-            if (x + w > vmax) { x = vx; yy += 38.0f; }
-            sprintf(buf, "##ov_th%d", i);
-            if (OvChip(buf, x, yy, Tr(names[i]), cur == i)) { s.colorOn = kOverlayThemes[i][0]; s.colorOff = kOverlayThemes[i][1]; }
-            x += w + 6.0f;
+    if (s_ovStatsPage) {
+        // Way back to the main settings (2026-12-01, HB): a small cross in the corner of the
+        // card, faint until the mouse or the pad selection is on it. Save closes the options too.
+        {
+            const float bs = 28.0f, bx = cx + cw - 10.0f - bs, by = cy0 + 10.0f;
+            const float mx = bx + bs * 0.5f, my = by + bs * 0.5f, a = 6.0f;
+            Hit hb = HitRect("##ov_stx", bx, by, bs, bs);
+            if (hb.hot) s_dl->AddCircleFilled(P(mx, my), bs * 0.5f * s_k, Rgb(kGold), 24);
+            const ImU32 c = hb.hot ? Rgb(0x1B2740) : Rgb(0xF2F5F8, 70);
+            s_dl->AddLine(P(mx - a, my - a), P(mx + a, my + a), c, 2.5f * s_k);
+            s_dl->AddLine(P(mx - a, my + a), P(mx + a, my - a), c, 2.5f * s_k);
+            if (hb.pressed) s_ovStatsPage = false;
         }
-        y = yy + 42.0f;
-    }
-
-    // Colours: a click on a swatch moves to the next palette colour
-    OvLabel(lx, y + 15.0f, Tr(STR_OV_COLORS), Tr(STR_OV_COL_HINT));
-    {
-        unsigned* cols[2] = { &s.colorOn, &s.colorOff };
-        for (int i = 0; i < 2; i++) {
-            sprintf(buf, "##ov_col%d", i);
-            if (OvSwatch(buf, vx + i * 56.0f, y, *cols[i])) {
-                int at = -1;
-                for (int p = 0; p < 8; p++) if (kOverlayPalette[p] == *cols[i]) at = p;
-                *cols[i] = kOverlayPalette[(at + 1) & 7];
+        OvLabel(lx, y + 16.0f, Tr(STR_OV_ST_SHOW), 0);
+        {
+            const StrId names[7] = { STR_OV_ST_FPS, STR_OV_ST_TEMPS, STR_OV_ST_CLOCK, STR_OV_ST_USB, STR_OV_ST_DISK, STR_OV_ST_MEM, STR_OV_ST_NET };
+            float x = vx, yy = y;
+            for (int i = 0; i < 7; i++) {
+                const float w = OvChipW(Tr(names[i]));
+                if (x + w > vmax) { x = vx; yy += 38.0f; }
+                sprintf(buf, "##ov_si%d", i);
+                const unsigned bit = 1u << i;   // HUD_ST_FPS... in this order (X360Remap/hud_stats.h)
+                if (OvChip(buf, x, yy, Tr(names[i]), (s.statsItems & bit) != 0)) s.statsItems ^= bit;
+                x += w + 6.0f;
             }
+            y = yy + 42.0f;
         }
-        Text(g_fontGSmall, 15.0f, vx + 118.0f, y + 15.0f, Rgb(kTxt3), Tr(STR_OV_CLICK_COL), AL_L, vmax - vx - 118.0f);
-    }
-    y += 50.0f;
-
-    // Position: keys, then panel
-    OvLabel(lx, y + 25.0f, Tr(STR_OV_POS), Tr(STR_OV_POS_HINT));
-    {
-        const int kc = OverlayGridIndex(s.keysX, kOverlayKeysXs), kr = OverlayGridIndex(s.keysY, kOverlayKeysYs);
-        const int hit = OvGrid("##ov_pk", vx, y, kc, kr);
-        if (hit >= 0) { s.keysX = kOverlayKeysXs[hit % 3]; s.keysY = kOverlayKeysYs[hit / 3]; }
-    }
-    y += 62.0f;
-
-    // Key style
-    OvLabel(lx, y + 16.0f, Tr(STR_OV_STYLE), 0);
-    {
-        float x = vx;
-        if (OvChip("##ov_s1", x, y, Tr(STR_OV_ST_IMG), s.style == 1)) s.style = 1;
-        x += OvChipW(Tr(STR_OV_ST_IMG)) + 8.0f;
-        if (OvChip("##ov_s0", x, y, Tr(STR_OV_ST_DRAW), s.style == 0)) s.style = 0;
-    }
-    y += 42.0f;
-
-    // Show / hide shortcut: "Change" waits for the next key press
-    OvLabel(lx, y + 15.0f, Tr(STR_OV_HOTKEY), Tr(STR_OV_HOTKEY_HINT));
-    {
-        if (om.capturing && om.keyEvent > 0) {
-            // Only modifier keys (E0-E7, the Windows key is E3 or E7) are stored: the plugin
-            // reads any other key as Windows. Esc cancels; other keys are ignored.
-            if (om.keyEvent >= 0xE0 && om.keyEvent <= 0xE7) { s.hotkey = (unsigned)om.keyEvent; om.capturing = false; }
-            else if (om.keyEvent == 0x29) om.capturing = false;
+        OvLabel(lx, y + 16.0f, Tr(STR_OV_ST_LAYOUT), 0);
+        {
+            float x = vx;
+            if (OvChip("##ov_sl0", x, y, Tr(STR_OV_ST_ROW), !s.statsVertical)) s.statsVertical = false;
+            x += OvChipW(Tr(STR_OV_ST_ROW)) + 8.0f;
+            if (OvChip("##ov_sl1", x, y, Tr(STR_OV_ST_COL), s.statsVertical)) s.statsVertical = true;
         }
-        char name[16];
-        const char* shown = om.capturing ? Tr(STR_OV_PRESS) : OverlayKeyName(s.hotkey, name, sizeof(name));
-        const float w = OvChipW(shown) < 70.0f ? 70.0f : OvChipW(shown);
-        s_dl->AddRectFilled(P(vx, y), P(vx + w, y + 32.0f), Rgb(0x0A1424), 4.0f * s_k);
-        s_dl->AddRect(P(vx, y), P(vx + w, y + 32.0f), Rgb(0x2F4A70), 4.0f * s_k, ImDrawCornerFlags_All, 1.0f);
-        Text(g_fontGBodyM, 20.0f, vx + w * 0.5f, y + 16.0f, Rgb(kGold), shown, AL_M, w - 6.0f);
-        if (OvChip("##ov_hk", vx + w + 8.0f, y, Tr(STR_OV_CHANGE), om.capturing)) om.capturing = !om.capturing;
-    }
+        y += 42.0f;
+        OvLabel(lx, y + 16.0f, Tr(STR_OV_ST_CORNER), 0);
+        {
+            // Screen order: top left, top right, bottom left, bottom right (values HUD_CORNER_*).
+            const StrId names[4] = { STR_OV_ST_TL, STR_OV_ST_TR, STR_OV_ST_BL, STR_OV_ST_BR };
+            const int corners[4] = { HUD_CORNER_TL, HUD_CORNER_TR, HUD_CORNER_BL, HUD_CORNER_BR };
+            float x = vx, yy = y;
+            for (int i = 0; i < 4; i++) {
+                const float w = OvChipW(Tr(names[i]));
+                if (i == 2) { x = vx; yy += 38.0f; }   // two rows, as on the screen
+                sprintf(buf, "##ov_sc%d", i);
+                if (OvChip(buf, x, yy, Tr(names[i]), s.statsCorner == corners[i])) s.statsCorner = corners[i];
+                x += w + 6.0f;
+            }
+            y = yy + 42.0f;
+        }
+    } else {
+        OvLabel(lx, y + 16.0f, Tr(STR_OV_HELP), 0);
+        {
+            float x = vx;
+            const bool none = !s.showKeys && !s.showPad;
+            if (OvChip("##ov_h0", x, y, Tr(STR_OV_H_NONE), none)) s.showKeys = s.showPad = false;
+            x += OvChipW(Tr(STR_OV_H_NONE)) + 8.0f;
+            if (OvChip("##ov_h1", x, y, Tr(STR_OV_C_KEYS), s.showKeys)) { s.showKeys = true; s.showPad = false; }
+            x += OvChipW(Tr(STR_OV_C_KEYS)) + 8.0f;
+            if (OvChip("##ov_h2", x, y, Tr(STR_OV_C_PAD), s.showPad)) { s.showPad = true; s.showKeys = false; }
+        }
+        y += 42.0f;
 
+        // Theme: five chips, wrapped if they overflow
+        OvLabel(lx, y + 16.0f, Tr(STR_OV_THEME), 0);
+        {
+            const StrId names[5] = { STR_OV_TH0, STR_OV_TH1, STR_OV_TH2, STR_OV_TH3, STR_OV_TH4 };
+            const int cur = OverlayThemeOf(s);
+            float x = vx, yy = y;
+            for (int i = 0; i < 5; i++) {
+                const float w = OvChipW(Tr(names[i]));
+                if (x + w > vmax) { x = vx; yy += 38.0f; }
+                sprintf(buf, "##ov_th%d", i);
+                if (OvChip(buf, x, yy, Tr(names[i]), cur == i)) { s.colorOn = kOverlayThemes[i][0]; s.colorOff = kOverlayThemes[i][1]; }
+                x += w + 6.0f;
+            }
+            y = yy + 42.0f;
+        }
+
+        // Colours: a click on a swatch moves to the next palette colour
+        OvLabel(lx, y + 15.0f, Tr(STR_OV_COLORS), Tr(STR_OV_COL_HINT));
+        {
+            unsigned* cols[2] = { &s.colorOn, &s.colorOff };
+            for (int i = 0; i < 2; i++) {
+                sprintf(buf, "##ov_col%d", i);
+                if (OvSwatch(buf, vx + i * 56.0f, y, *cols[i])) {
+                    int at = -1;
+                    for (int p = 0; p < 8; p++) if (kOverlayPalette[p] == *cols[i]) at = p;
+                    *cols[i] = kOverlayPalette[(at + 1) & 7];
+                }
+            }
+            Text(g_fontGSmall, 15.0f, vx + 118.0f, y + 15.0f, Rgb(kTxt3), Tr(STR_OV_CLICK_COL), AL_L, vmax - vx - 118.0f);
+        }
+        y += 50.0f;
+
+        // Position: keys, then panel
+        OvLabel(lx, y + 25.0f, Tr(STR_OV_POS), Tr(STR_OV_POS_HINT));
+        {
+            const int kc = OverlayGridIndex(s.keysX, kOverlayKeysXs), kr = OverlayGridIndex(s.keysY, kOverlayKeysYs);
+            const int hit = OvGrid("##ov_pk", vx, y, kc, kr);
+            if (hit >= 0) { s.keysX = kOverlayKeysXs[hit % 3]; s.keysY = kOverlayKeysYs[hit / 3]; }
+        }
+        y += 62.0f;
+
+        // Key style
+        OvLabel(lx, y + 16.0f, Tr(STR_OV_STYLE), 0);
+        {
+            float x = vx;
+            if (OvChip("##ov_s1", x, y, Tr(STR_OV_ST_IMG), s.style == 1)) s.style = 1;
+            x += OvChipW(Tr(STR_OV_ST_IMG)) + 8.0f;
+            if (OvChip("##ov_s0", x, y, Tr(STR_OV_ST_DRAW), s.style == 0)) s.style = 0;
+        }
+        y += 42.0f;
+
+        // Show / hide shortcut: "Change" waits for the next key press
+        OvLabel(lx, y + 15.0f, Tr(STR_OV_HOTKEY), Tr(STR_OV_HOTKEY_HINT));
+        {
+            if (om.capturing && om.keyEvent > 0) {
+                // Only modifier keys (E0-E7, the Windows key is E3 or E7) are stored: the plugin
+                // reads any other key as Windows. Esc cancels; other keys are ignored.
+                if (om.keyEvent >= 0xE0 && om.keyEvent <= 0xE7) { s.hotkey = (unsigned)om.keyEvent; om.capturing = false; }
+                else if (om.keyEvent == 0x29) om.capturing = false;
+            }
+            char name[16];
+            const char* shown = om.capturing ? Tr(STR_OV_PRESS) : OverlayKeyName(s.hotkey, name, sizeof(name));
+            const float w = OvChipW(shown) < 70.0f ? 70.0f : OvChipW(shown);
+            s_dl->AddRectFilled(P(vx, y), P(vx + w, y + 32.0f), Rgb(0x0A1424), 4.0f * s_k);
+            s_dl->AddRect(P(vx, y), P(vx + w, y + 32.0f), Rgb(0x2F4A70), 4.0f * s_k, ImDrawCornerFlags_All, 1.0f);
+            Text(g_fontGBodyM, 20.0f, vx + w * 0.5f, y + 16.0f, Rgb(kGold), shown, AL_M, w - 6.0f);
+            if (OvChip("##ov_hk", vx + w + 8.0f, y, Tr(STR_OV_CHANGE), om.capturing)) om.capturing = !om.capturing;
+        }
+
+    }
     // Save / Reset + result
     const float by = cy0 + ch - 80.0f;
     if (om.savedAt >= 0.0 && ImGui::GetTime() - om.savedAt < 6.0)
@@ -2022,9 +2326,9 @@ void DrawUiGlossyOverlay(GlossyOverlayModel& om, int& activeTab, float screenW, 
     {
         const float bw = (cw - 50.0f) * 0.5f;
         GlRect r1 = { lx, by, bw, 42.0f }, t1 = { lx + bw * 0.5f, by + 21.0f, 0.0f, 0.0f };
-        if (Button("##ov_reset", r1, t1, GA_BTN_HALF, GA_BTN_HALF_F, Tr(STR_OV_RESET))) { s = OverlaySettings(); om.capturing = false; }
+        if (Button("##ov_reset", r1, t1, GA_BTN_HALF, GA_BTN_HALF_F, Tr(STR_OV_RESET))) { const int dm = s.drawMode; s = OverlaySettings(); s.drawMode = dm; om.capturing = false; }
         GlRect r2 = { lx + bw + 10.0f, by, bw, 42.0f }, t2 = { lx + bw * 1.5f + 10.0f, by + 21.0f, 0.0f, 0.0f };
-        if (Button("##ov_save", r2, t2, GA_BTN_HALF, GA_BTN_HALF_F, Tr(STR_OV_SAVE), true)) om.reqSave = true;
+        if (Button("##ov_save", r2, t2, GA_BTN_HALF, GA_BTN_HALF_F, Tr(STR_OV_SAVE), true)) { om.reqSave = true; s_ovStatsPage = false; }   // saved: back to the main settings
     }
 }
 
@@ -2139,6 +2443,62 @@ static const char* PadName(int i) {
     }
 }
 
+// Label of a pad button: B<n> for a USB pad, the button name for an original controller.
+static void BtnLabel(const GlossyPadModel& pm, int b, char* out) {
+    if (pm.isXbox && b >= 0 && b < PAD_CELLS) strcpy(out, PadName(b));
+    else if (pm.isXbox) strcpy(out, "-");   // no button yet: "B18" means nothing on an original controller
+    else sprintf(out, "B%d", b + 1);
+}
+
+// Turbo = two steps, button on N ms then off N ms (CONTRACT.md "repeat"); rates 5, 10, 15, 20 per second.
+static int TurboRate(const GlossyPadMacro& mc) {
+    const int period = mc.stepCount >= 2 ? mc.steps[0].ms + mc.steps[1].ms : 0;
+    if (period <= 0) return 10;
+    const int r = (1000 + period / 2) / period;
+    return r <= 7 ? 5 : r <= 12 ? 10 : r <= 17 ? 15 : 20;
+}
+static const char* TurboWord(int rate) {
+    return Tr(rate == 5 ? STR_PAD_SPEED_1 : rate == 15 ? STR_PAD_SPEED_3 : rate == 20 ? STR_PAD_SPEED_4 : STR_PAD_SPEED_2);
+}
+static void SetTurbo(GlossyPadMacro& mc, unsigned cellMask, int rate) {
+    const int half = rate == 5 ? 100 : rate == 15 ? 33 : rate == 20 ? 25 : 50;
+    mc.repeat = true;
+    mc.stepCount = 2;
+    mc.steps[0].mask = cellMask; mc.steps[0].ms = half;
+    mc.steps[1].mask = 0;        mc.steps[1].ms = half;
+}
+
+// A full-screen card over the page (help, first-time screen). Returns true when closed.
+static bool PadOverlay(const char* title, const char* text, const char* okLabel) {
+    s_dl->AddRectFilled(P(0.0f, 0.0f), P(1280.0f, 720.0f), IM_COL32(6, 10, 18, 220));
+    const float x = 220.0f, y = 110.0f, w = 840.0f, h = 500.0f;
+    s_dl->AddRectFilled(P(x, y), P(x + w, y + h), Rgb(0x16202E), 14.0f * s_k);
+    s_dl->AddRect(P(x, y), P(x + w, y + h), Rgb(kGold), 14.0f * s_k, ImDrawCornerFlags_All, 2.0f);
+    DrawPadGlyph(x + 30.0f, y + 26.0f, 40.0f, 30.0f);
+    Text(g_fontGTitle, 34.0f, x + 84.0f, y + 42.0f, Rgb(kGold), title, AL_L, w - 120.0f);
+    TextWrap(g_fontGBody, 22.0f, x + 32.0f, y + 84.0f, w - 64.0f, Rgb(kTxt), text);
+    const float bw = 220.0f, bh = 50.0f, bx = x + w - bw - 28.0f, by = y + h - bh - 24.0f;
+    Hit hb = HitRect("##gp_ovok", bx, by, bw, bh);
+    s_dl->AddRectFilled(P(bx, by), P(bx + bw, by + bh), Rgb(hb.hot ? kGold : 0x2A3A50), 10.0f * s_k);
+    Text(g_fontGBodyM, 24.0f, bx + bw * 0.5f, by + bh * 0.5f, Rgb(hb.hot ? 0x1B2740 : 0xF2F5F8), okLabel, AL_M, bw - 16.0f);
+    return hb.pressed;
+}
+
+// Right column of an original controller (no stick row in step 1): "Go further", players.
+static void XboxSidePanel(GlossyPadModel& pm) {
+    char buf[96];
+    DrawPadGlyph(966.0f, 168.0f, 34.0f, 26.0f);
+    Text(g_fontGTitle, 37.0f, GL_TxtTitreSouris.x, GL_TxtTitreSouris.y, Rgb(0xF2F5F8), Tr(STR_PAD_MORE), AL_L, 240.0f);
+    ImgAt(GA_TITLE_RULE_S, GL_RegleSouris);
+    const float x = 962.0f, w = 276.0f, y = 204.0f;
+    Hit h = HitRect("##gp_players", x, y, w, 40.0f);
+    Cell9(h.hot ? GA_MCELL_S_F : GA_MCELL_S, x, y, w);
+    strcpy(buf, Tr(pm.playersMerged ? STR_PAD_PLAYERS_MERGED : STR_PAD_PLAYERS_SEP));
+    Text(g_fontGBody, 22.0f, x + 16.0f, y + 20.0f, Rgb(h.hot ? kGold : kTxt), buf, AL_L, w - 30.0f);
+    if (h.pressed) pm.reqPlayersMerged = pm.playersMerged ? 2 : 1;
+    TextWrap(g_fontGSmall, 16.0f, x + 2.0f, y + 48.0f, w - 4.0f, Rgb(kTxt3), Tr(STR_PAD_PLAYERS_HELP));
+}
+
 static void MaskText(unsigned mask, char* out) {   // "A + D-Right"
     out[0] = 0;
     for (int i = 0; i < PAD_CELLS; i++)
@@ -2166,6 +2526,20 @@ static int FreeTrigger(const GlossyPadModel& pm) {
     return 0;
 }
 
+// A turbo sits on a real button. On an original controller every cell already maps to itself,
+// so FreeTrigger() would give 18, which is no button ("B18"): take RT, or the first cell
+// without a macro.
+static int FreeTurboBtn(const GlossyPadModel& pm) {
+    if (!pm.isXbox) return FreeTrigger(pm);
+    for (int k = 0; k < PAD_CELLS; k++) {
+        const int b = (7 + k) % PAD_CELLS;
+        bool used = false;
+        for (int j = 0; j < pm.macroCount; j++) used = used || pm.macros[j].btn == b;
+        if (!used) return b;
+    }
+    return 7;
+}
+
 static void OpenEditor(GlossyPadModel& pm, int idx) {
     pm.editMacro = idx; pm.editStep = 0; pm.stepScroll = 0;
     pm.capTrigger = false; pm.recording = false; pm.testing = false;
@@ -2182,6 +2556,7 @@ static void MacroSummary(const GlossyPadMacro& mc, char* out) {   // "6 pas  ·  
     int total = 0;
     for (int s = 0; s < mc.stepCount; s++) total += mc.steps[s].ms;
     char a[24];
+    if (mc.repeat) { sprintf(out, Tr(STR_PAD_TURBO_RATE_FMT), TurboWord(TurboRate(mc))); return; }
     sprintf(a, Tr(STR_PAD_STEPS_FMT), mc.stepCount);
     if (total > 0) sprintf(out, "%s  \xC2\xB7  %d.%d s", a, total / 1000, (total % 1000) / 100);
     else strcpy(out, a);
@@ -2190,32 +2565,73 @@ static void MacroSummary(const GlossyPadMacro& mc, char* out) {   // "6 pas  ·  
 // ---------------------------------------------------------------------------------
 // Main page of a controller
 // ---------------------------------------------------------------------------------
+// Nothing is saved before the user confirms (2026-12-01, HB: "a button pressed by mistake
+// starts a remap, the user does not know how to stop it and ends up with buttons he did not
+// want"). One cell: the captured button waits in s_pendCell / s_pendBtn. The assistant: its
+// buttons are applied as it goes (the user sees them) and the old ones kept to put back.
+static int  s_pendCell = -1, s_pendBtn = -1;
+static bool s_wizAsk = false;
+static int  s_wizCount = 0;
+static int  s_wizOldIdx[PAD_CELLS];
+static int  s_wizOldMacroBtn[PAD_MACROS_MAX];
+
+static void PadAssign(GlossyPadModel& pm, int cell, int b) {
+    pm.btnIdx[cell] = b;
+    for (int j = 0; j < pm.macroCount; j++) if (pm.macros[j].btn == b) pm.macros[j].btn = FreeTrigger(pm);
+}
+static void PadWizardEnd() { if (s_wizCount > 0) s_wizAsk = true; }
+void UiGlossyDemoPadAsk() { s_pendCell = 0; s_pendBtn = 3; }
+
 static void PadMainPage(GlossyPadModel& pm, double now, ImGuiIO& io, unsigned newBits) {
     char buf[128];
-    const bool editable = pm.hasEntry && pm.hasAxes;
+    const bool editable = (pm.hasEntry && pm.hasAxes) || pm.isXbox;
 
-    // capture: next pad button pressed while a cell waits
+    // capture: next pad button pressed while a cell waits.
+    // 2026-12-01 (HB, generic USB pad driving the Studio): the A that opened the capture
+    // reaches us later through the plugin and was taken as the remap. A new waiting cell
+    // is armed only once every button is up.
+    static int s_capCell = -1;
+    static bool s_capArmed = false;
+    if (pm.captureCell != s_capCell) { s_capCell = pm.captureCell; s_capArmed = false; }
     if (pm.captureCell >= 0) {
-        if (now > pm.captureUntil || !editable) { pm.captureCell = -1; pm.wizard = false; }
+        if (now > pm.captureUntil || !editable) { if (pm.wizard) PadWizardEnd(); pm.captureCell = -1; pm.wizard = false; }
+        else if (!s_capArmed) { if (!pm.liveMask) s_capArmed = true; }
         else if (pm.hasLive && newBits) {
             int b = 0;
             while (b < 31 && !(newBits & (1u << b))) b++;
-            pm.btnIdx[pm.captureCell] = b;
-            for (int j = 0; j < pm.macroCount; j++) if (pm.macros[j].btn == b) pm.macros[j].btn = FreeTrigger(pm);
-            pm.reqSaveButtons = true;
-            if (pm.wizard && pm.captureCell + 1 < PAD_CELLS) { pm.captureCell++; pm.captureUntil = now + 10.0; }
-            else { pm.captureCell = -1; pm.wizard = false; }
+            if (!pm.wizard) { s_pendCell = pm.captureCell; s_pendBtn = b; pm.captureCell = -1; }
+            else {
+                PadAssign(pm, pm.captureCell, b);
+                s_wizCount++;
+                if (pm.captureCell + 1 < PAD_CELLS) { pm.captureCell++; pm.captureUntil = now + 10.0; }
+                else { pm.captureCell = -1; pm.wizard = false; PadWizardEnd(); }
+            }
         }
     }
     const bool capturing = pm.captureCell >= 0;
+    if (capturing) s_padCapFrame = ImGui::GetFrameCount();   // main.cpp freezes the pad navigation
 
     // ---- left column: title, Assistant, the 21 cells ------------------------------
-    DrawPadGlyph(GL_IcoTitreClavier.x, GL_IcoTitreClavier.y, GL_IcoTitreClavier.w, GL_IcoTitreClavier.h);
-    Text(g_fontGTitle, 37.0f, GL_TxtTitreClavier.x, GL_TxtTitreClavier.y, Rgb(0xF2F5F8), Tr(STR_PAD_TITLE));
+    if (pm.isXbox) BadgeScaled(12, GL_IcoTitreClavier.x + GL_IcoTitreClavier.w * 0.5f, GL_IcoTitreClavier.y + GL_IcoTitreClavier.h * 0.5f, 0.9f, 255);
+    else DrawPadGlyph(GL_IcoTitreClavier.x, GL_IcoTitreClavier.y, GL_IcoTitreClavier.w, GL_IcoTitreClavier.h);
+    {
+        const float tw = Text(g_fontGTitle, 37.0f, GL_TxtTitreClavier.x, GL_TxtTitreClavier.y, Rgb(0xF2F5F8), Tr(STR_PAD_TITLE));
+        const float qx = GL_TxtTitreClavier.x + tw + 26.0f, qy = GL_TxtTitreClavier.y;
+        Hit hq = HitRect("##gp_help", qx - 16.0f, qy - 16.0f, 32.0f, 32.0f);
+        s_dl->AddCircle(P(qx, qy), 14.0f * s_k, Rgb(hq.hot ? kGold : 0x8FA2B8), 24, 2.0f);
+        Text(g_fontGBodyM, 22.0f, qx, qy, Rgb(hq.hot ? kGold : 0xC8D2DE), "?", AL_M);
+        if (hq.pressed) pm.showHelp = true;
+    }
     ImgAt(GA_TITLE_RULE, GL_RegleClavier);
     {
         sprintf(buf, Tr(STR_PAD_WIZARD), PAD_CELLS);
         if (Button("##gp_wiz", GL_BtnAssistant, GL_TxtAssistant, GA_BTN_WIDE, GA_BTN_WIDE_F, buf, pm.wizard) && editable && pm.hasLive) {
+            if (pm.wizard) PadWizardEnd();
+            else {
+                s_wizCount = 0;
+                for (int i = 0; i < PAD_CELLS; i++) s_wizOldIdx[i] = pm.btnIdx[i];
+                for (int j = 0; j < pm.macroCount && j < PAD_MACROS_MAX; j++) s_wizOldMacroBtn[j] = pm.macros[j].btn;
+            }
             pm.wizard = !pm.wizard;
             pm.captureCell = pm.wizard ? 0 : -1;
             pm.captureUntil = now + 10.0;
@@ -2242,14 +2658,14 @@ static void PadMainPage(GlossyPadModel& pm, double now, ImGuiIO& io, unsigned ne
             Text(g_fontGBodyM, 21.0f, kRight, cyc, Rgb(kGold), Tr(STR_GLOSSY_CAPTURE), AL_R, GL_CaseA.w - 60.0f);
         } else {
             const int b = real ? pm.btnIdx[i] : -1;
-            if (b >= 0) sprintf(buf, "B%d", b + 1); else strcpy(buf, "-");
+            if (b >= 0) BtnLabel(pm, b, buf); else strcpy(buf, "-");
             KeyChip(kRight, cyc, buf, b < 0);
         }
         if (real && (held || (h.hot && focusIdx < 0))) focusIdx = i;
         if (real && editable) {
             if (h.pressed) {
                 if (pm.hasLive) { pm.captureCell = waiting ? -1 : i; pm.wizard = false; pm.captureUntil = now + 10.0; }
-                else { pm.btnIdx[i] = pm.btnIdx[i] >= 15 ? -1 : pm.btnIdx[i] + 1; pm.reqSaveButtons = true; }
+                else { pm.btnIdx[i] = pm.btnIdx[i] >= (pm.isXbox ? PAD_CELLS - 1 : 15) ? -1 : pm.btnIdx[i] + 1; pm.reqSaveButtons = true; }
             }
             if (h.rclick) { pm.btnIdx[i] = -1; pm.captureCell = -1; pm.reqSaveButtons = true; }
             if (h.hot && !pm.hasLive) ImGui::SetTooltip("%s", Tr(STR_PAD_NOLIVE));
@@ -2262,7 +2678,8 @@ static void PadMainPage(GlossyPadModel& pm, double now, ImGuiIO& io, unsigned ne
         const GlPadPoint& p = GL_PAD_POINTS[focusIdx];
         ImgCentered(p.glowAsset, p.x, p.y);
         const int b = pm.btnIdx[focusIdx];
-        if (b >= 0) sprintf(buf, "  \xC2\xB7  B%d", b + 1); else strcpy(buf, "  \xC2\xB7  -");
+        strcpy(buf, "  \xC2\xB7  ");
+        if (b >= 0) BtnLabel(pm, b, buf + strlen(buf)); else strcat(buf, "-");
         const float w1 = TextW(g_fontGBodyM, 26.0f, PadName(focusIdx)), w2 = TextW(g_fontGBody, 25.0f, buf);
         const float x = p.labelX - (w1 + w2) * 0.5f;
         Text(g_fontGBodyM, 26.0f, x, p.labelY, Rgb(kGold), PadName(focusIdx));
@@ -2270,7 +2687,19 @@ static void PadMainPage(GlossyPadModel& pm, double now, ImGuiIO& io, unsigned ne
     }
     if (!editable)      Text(g_fontGBody, 22.0f, 670.0f, 622.0f, Rgb(kMsg), Tr(STR_PAD_NOENTRY), AL_M, 500.0f);
     else if (capturing) Text(g_fontGBody, 24.0f, 670.0f, 622.0f, Rgb(kMsg), Tr(STR_PAD_PRESS), AL_M, 500.0f);
+    else if (pm.isXbox) TextWrap(g_fontGSmall, 17.0f, 430.0f, 606.0f, 480.0f, Rgb(kTxt3), Tr(STR_PAD_XBOX_HELP));
+    {   // game the macros and turbo belong to (click: next known game)
+        sprintf(buf, Tr(STR_PAD_GAME_FMT), pm.gameLabel ? pm.gameLabel : Tr(STR_PAD_GAME_ALL));
+        const float gw = TextW(g_fontGBodyM, 22.0f, buf) + 28.0f, gx = 670.0f - gw * 0.5f, gy = 652.0f;
+        Hit hg = HitRect("##gp_game", gx, gy - 17.0f, gw, 34.0f);
+        s_dl->AddRectFilled(P(gx, gy - 17.0f), P(gx + gw, gy + 17.0f), Rgb(hg.hot ? 0x3A3216 : 0x1C2838), 8.0f * s_k);
+        Text(g_fontGBodyM, 22.0f, 670.0f, gy, Rgb(hg.hot ? kGold : kTxt), buf, AL_M, gw);
+        if (hg.pressed && editable) pm.reqGameNext = true;
+        if (hg.hot) ImGui::SetTooltip("%s", Tr(STR_PAD_MACROS_HELP));
+    }
 
+    if (pm.isXbox) XboxSidePanel(pm);
+    else {
     // ---- right column: right stick (the mouse slider panel, one slider + invert Y) -
     BadgeScaled(PAD_CELLS - 8, 975.0f, 175.0f, 1.0f, 255);   // R3 badge as the title icon
     Text(g_fontGTitle, 37.0f, GL_TxtTitreSouris.x, GL_TxtTitreSouris.y, Rgb(0xF2F5F8), Tr(STR_PAD_STICK), AL_L, 240.0f);
@@ -2301,13 +2730,15 @@ static void PadMainPage(GlossyPadModel& pm, double now, ImGuiIO& io, unsigned ne
         if (hi.pressed && editable) { pm.invertRY = !pm.invertRY; pm.reqSaveStick = true; }
     }
 
+    }
+
     // ---- right column: macros (mouse-style cells) -----------------------------------
     DrawStepsGlyph(964.0f, 318.0f);
     Text(g_fontGTitle, 37.0f, GL_TxtTitreSouris.x, 331.0f, Rgb(0xF2F5F8), Tr(STR_PAD_MACROS), AL_L, 240.0f);
     { GlRect rule = { 960.0f, 352.0f, 276.0f, 1.0f }; ImgAt(GA_TITLE_RULE_S, rule); }
     {
         const int rows = 6;
-        const int items = pm.macroCount + (pm.macroCount < PAD_MACROS_MAX ? 1 : 0);
+        const int items = pm.macroCount + (pm.macroCount < PAD_MACROS_MAX ? 2 : 0);   // + Macro, + Turbo
         const float x = 962.0f, w = 276.0f, y0 = 364.0f, pitch = 46.0f;
         const ImVec2 mp = io.MousePos;
         if (io.MouseWheel != 0.0f && mp.x >= x * s_k && mp.x <= (x + w) * s_k && mp.y >= y0 * s_k && mp.y <= (y0 + rows * pitch) * s_k)
@@ -2324,7 +2755,7 @@ static void PadMainPage(GlossyPadModel& pm, double now, ImGuiIO& io, unsigned ne
                 sprintf(buf, "##gp_mac%d", k);
                 Hit h = HitRect(buf, x, y, w - 30.0f, 40.0f);
                 Cell9(h.hot ? GA_MCELL_S_F : GA_MCELL_S, x, y, w);
-                sprintf(buf, "B%d", mc.btn + 1);
+                BtnLabel(pm, mc.btn, buf);
                 KeyChip(x + 52.0f, cy, buf, false);
                 Text(g_fontGBody, 26.0f, x + 70.0f, cy, Rgb(h.hot ? kGold : kTxt3), "\xE2\x80\xBA", AL_M);
                 MacroSummary(mc, buf);
@@ -2335,6 +2766,23 @@ static void PadMainPage(GlossyPadModel& pm, double now, ImGuiIO& io, unsigned ne
                 Text(g_fontGBodyM, 22.0f, x + w - 16.0f, cy, Rgb(hx.hot ? 0xF0605A : kTxt3), "x", AL_M);
                 if (h.pressed) OpenEditor(pm, k);
                 if (hx.pressed || h.rclick) del = k;
+            } else if (k == pm.macroCount + 1) {
+                Hit h = HitRect("##gp_tadd", x, y, w, 40.0f);
+                Cell9(GA_MCELL_S_ADD, x, y, w, h.hot ? 255 : 170);
+                sprintf(buf, "+  %s", Tr(STR_PAD_ADD_TURBO));
+                Text(g_fontGBody, 22.0f, x + w * 0.5f, cy, Rgb(h.hot ? kGold : kTxt2), buf, AL_M, w - 20.0f);
+                if (h.hot) ImGui::SetTooltip("%s", Tr(STR_PAD_TURBO_TIP));
+                if (h.pressed) {
+                    GlossyPadMacro& mc = pm.macros[pm.macroCount];
+                    mc.btn = FreeTurboBtn(pm);
+                    int cell = 7;   // RT until the trigger is picked
+                    if (pm.isXbox && mc.btn < PAD_CELLS) cell = mc.btn;
+                    SetTurbo(mc, 1u << cell, 10);
+                    pm.macroCount++;
+                    OpenEditor(pm, pm.macroCount - 1);
+                    pm.capTrigger = pm.hasLive;
+                    pm.reqSaveButtons = true;
+                }
             } else {
                 Hit h = HitRect("##gp_madd", x, y, w, 40.0f);
                 Cell9(GA_MCELL_S_ADD, x, y, w, h.hot ? 255 : 170);
@@ -2342,7 +2790,7 @@ static void PadMainPage(GlossyPadModel& pm, double now, ImGuiIO& io, unsigned ne
                 Text(g_fontGBody, 22.0f, x + w * 0.5f, cy, Rgb(h.hot ? kGold : kTxt2), buf, AL_M, w - 20.0f);
                 if (h.pressed) {
                     GlossyPadMacro& mc = pm.macros[pm.macroCount];
-                    mc.btn = FreeTrigger(pm); mc.stepCount = 1; mc.steps[0].mask = 1u; mc.steps[0].ms = 80;
+                    mc.btn = FreeTrigger(pm); mc.stepCount = 1; mc.steps[0].mask = 1u; mc.steps[0].ms = 80; mc.repeat = false;
                     pm.macroCount++;
                     OpenEditor(pm, pm.macroCount - 1);
                     pm.capTrigger = pm.hasLive;   // pick the trigger button right away
@@ -2358,6 +2806,76 @@ static void PadMainPage(GlossyPadModel& pm, double now, ImGuiIO& io, unsigned ne
 // Macro editor: step list (left), the pad lit like the real page does (centre),
 // toggles of the 17 buttons + pause and the step duration (right).
 // ---------------------------------------------------------------------------------
+static void TurboFollowBtn(const GlossyPadModel& pm, GlossyPadMacro& mc, int b) {
+    int cell = -1;
+    if (pm.isXbox) cell = b < PAD_CELLS ? b : -1;
+    else for (int i = 0; i < PAD_CELLS && cell < 0; i++) if (pm.btnIdx[i] == b) cell = i;
+    if (cell >= 0) SetTurbo(mc, 1u << cell, TurboRate(mc));
+}
+
+// Turbo: three numbered choices instead of the step editor (2026-11-29, HB: the ms steps
+// read like nothing). Returns true when "Done" closes it.
+static bool PadTurboPage(GlossyPadModel& pm, GlossyPadMacro& mc, double now) {
+    char buf[160];
+    DrawStepsGlyph(GL_IcoTitreClavier.x + 2.0f, GL_IcoTitreClavier.y - 2.0f);
+    Text(g_fontGTitle, 37.0f, GL_TxtTitreClavier.x, GL_TxtTitreClavier.y, Rgb(0xF2F5F8), Tr(STR_PAD_ADD_TURBO));
+    ImgAt(GA_TITLE_RULE, GL_RegleClavier);
+    const float x = GL_CaseA.x, w = 344.0f, y = GL_CaseA.y;
+
+    sprintf(buf, Tr(STR_PAD_TURBO_STEP1_FMT), pm.gameLabel ? pm.gameLabel : Tr(STR_PAD_GAME_ALL));
+    Text(g_fontGBodyM, 24.0f, x, y + 18.0f, Rgb(kTxt), buf, AL_L, w);
+
+    Text(g_fontGBodyM, 24.0f, x, y + 78.0f, Rgb(kTxt), Tr(STR_PAD_TURBO_STEP2), AL_L, w);
+    {   // the button: click, then press it on the controller
+        if (pm.capTrigger) strcpy(buf, Tr(STR_PAD_TRIG_WAIT)); else BtnLabel(pm, mc.btn, buf);
+        float bw = TextW(g_fontGBodyM, 22.0f, buf) + 28.0f;
+        if (bw < 60.0f) bw = 60.0f;
+        const float by = y + 122.0f;
+        Hit h = HitRect("##gt_btn", x + 24.0f, by - 17.0f, bw, 34.0f);
+        s_dl->AddRectFilled(P(x + 24.0f, by - 17.0f), P(x + 24.0f + bw, by + 17.0f), Rgb(pm.capTrigger ? 0x3A3216 : 0xECEFF2), 7.0f * s_k);
+        if (pm.capTrigger || h.hot) s_dl->AddRect(P(x + 24.0f, by - 17.0f), P(x + 24.0f + bw, by + 17.0f), Rgb(kGold), 7.0f * s_k, ImDrawCornerFlags_All, 1.5f);
+        Text(g_fontGBodyM, 22.0f, x + 24.0f + bw * 0.5f, by, Rgb(pm.capTrigger ? kGold : 0x1B2740), buf, AL_M);
+        if (h.hot) ImGui::SetTooltip("%s", Tr(STR_PAD_TRIG_HINT));
+        if (h.pressed) {
+            if (pm.hasLive) pm.capTrigger = !pm.capTrigger;
+            else { mc.btn = (mc.btn + 1) % (pm.isXbox ? PAD_CELLS : 16); TurboFollowBtn(pm, mc, mc.btn); pm.reqSaveButtons = true; }
+        }
+    }
+
+    Text(g_fontGBodyM, 24.0f, x, y + 188.0f, Rgb(kTxt), Tr(STR_PAD_TURBO_STEP3), AL_L, w);
+    {   // four speeds, 2 x 2
+        static const int kRates[4] = { 5, 10, 15, 20 };
+        const int rate = TurboRate(mc);
+        for (int i = 0; i < 4; i++) {
+            const float px = x + 24.0f + (i % 2) * 164.0f, py = y + 232.0f + (i / 2) * 44.0f, pw = 156.0f;
+            char id[16];
+            sprintf(id, "##gt_rate%d", i);
+            Hit h = HitRect(id, px, py - 17.0f, pw, 34.0f);
+            const bool on = (rate == kRates[i]);
+            s_dl->AddRectFilled(P(px, py - 17.0f), P(px + pw, py + 17.0f), Rgb(on ? 0x3A3216 : (h.hot ? 0x2C3E56 : 0x1C2838)), 7.0f * s_k);
+            if (on) s_dl->AddRect(P(px, py - 17.0f), P(px + pw, py + 17.0f), Rgb(kGold), 7.0f * s_k, ImDrawCornerFlags_All, 1.5f);
+            Text(g_fontGBodyM, 22.0f, px + pw * 0.5f, py, Rgb(on || h.hot ? kGold : kTxt2), TurboWord(kRates[i]), AL_M, pw - 8.0f);
+            if (h.pressed && !on) { SetTurbo(mc, mc.steps[0].mask, kRates[i]); pm.reqSaveButtons = true; }
+        }
+    }
+
+    // centre: the pad, its turbo button blinking at the chosen speed
+    ImgAt(GA_PAD_FRONT, GL_ImgManetteFace);
+    const double half = mc.steps[0].ms > 0 ? mc.steps[0].ms / 1000.0 : 0.05;
+    GlowMask(fmod(now, half * 2.0) < half ? mc.steps[0].mask : 0u);
+    Text(g_fontGBody, 22.0f, 670.0f, 560.0f, Rgb(kTxt2), Tr(STR_PAD_TURBO_TIP), AL_M, 480.0f);
+    if (Button("##gp_done", GL_BtnCalibrer, GL_TxtCalibrer, GA_BTN_HALF, GA_BTN_HALF_F, Tr(STR_PAD_DONE))) {
+        pm.editMacro = -1; pm.capTrigger = false;
+        return true;
+    }
+
+    // right: how it works
+    Text(g_fontGTitle, 37.0f, GL_TxtTitreSouris.x, GL_TxtTitreSouris.y, Rgb(0xF2F5F8), Tr(STR_PAD_TURBO_HOW_T), AL_L, 260.0f);
+    ImgAt(GA_TITLE_RULE_S, GL_RegleSouris);
+    TextWrap(g_fontGBody, 21.0f, 962.0f, 206.0f, 276.0f, Rgb(kTxt2), Tr(STR_PAD_TURBO_HOW));
+    return false;
+}
+
 static void PadEditorPage(GlossyPadModel& pm, double now, ImGuiIO& io, unsigned newBits) {
     char buf[160], id[32];
     if (pm.editMacro < 0 || pm.editMacro >= pm.macroCount) { pm.editMacro = -1; return; }
@@ -2371,11 +2889,19 @@ static void PadEditorPage(GlossyPadModel& pm, double now, ImGuiIO& io, unsigned 
         bool taken = false;
         for (int j = 0; j < pm.macroCount; j++) taken = taken || (j != pm.editMacro && pm.macros[j].btn == b);
         if (!taken) {
-            for (int i = 0; i < PAD_CELLS; i++) if (pm.btnIdx[i] == b) pm.btnIdx[i] = -1;   // a macro trigger is not a plain button
+            if (mc.repeat) TurboFollowBtn(pm, mc, b);   // a turbo repeats the button it is on
+            // a macro trigger is not a plain button; a game's macro keeps it for the other games
+            // (the plugin skips it only in that game)
+            if (pm.gameTitle == 0) for (int i = 0; i < PAD_CELLS; i++) if (pm.btnIdx[i] == b) pm.btnIdx[i] = -1;
             mc.btn = b;
             pm.capTrigger = false;
             pm.reqSaveButtons = true;
         }
+    }
+    if (mc.repeat) {
+        pm.recording = false; pm.testing = false;
+        if (PadTurboPage(pm, mc, now)) s_lastStep = -1;
+        return;
     }
 
     // ---- recording: every change of the held cells becomes a step with its real time
@@ -2424,7 +2950,7 @@ static void PadEditorPage(GlossyPadModel& pm, double now, ImGuiIO& io, unsigned 
     const float tw0 = Text(g_fontGTitle, 37.0f, GL_TxtTitreClavier.x, GL_TxtTitreClavier.y, Rgb(0xF2F5F8), Tr(STR_PAD_ED_TITLE));
     {   // trigger chip: click, then press the button
         const float cx0 = GL_TxtTitreClavier.x + tw0 + 16.0f, cy = GL_TxtTitreClavier.y;
-        if (pm.capTrigger) strcpy(buf, Tr(STR_PAD_TRIG_WAIT)); else sprintf(buf, "B%d", mc.btn + 1);
+        if (pm.capTrigger) strcpy(buf, Tr(STR_PAD_TRIG_WAIT)); else BtnLabel(pm, mc.btn, buf);
         float w = TextW(g_fontGBodyM, 20.0f, buf) + 14.0f;
         if (w < 28.0f) w = 28.0f;
         Hit h = HitRect("##gp_trig", cx0, cy - 13.0f, w, 26.0f);
@@ -2660,8 +3186,49 @@ void DrawUiGlossyPad(GlossyPadModel& pm, int& activeTab, float screenW, float sc
 
     const unsigned newBits = pm.liveMask & ~s_prevMask;
     s_prevMask = pm.liveMask;
-    if (pm.editMacro >= 0) PadEditorPage(pm, now, io, newBits);
-    if (pm.editMacro < 0)  PadMainPage(pm, now, io, newBits);
+    const bool asking = s_pendCell >= 0 || s_wizAsk;
+    const bool overlay = pm.showHelp || pm.showFirstTime || asking;
+    if (overlay) s_blockHits = true;   // the page under the card takes no click
+    if (s_demoTurbo && pm.isXbox && pm.editMacro < 0 && !overlay && pm.macroCount < PAD_MACROS_MAX) {
+        s_demoTurbo = false;
+        GlossyPadMacro& mc = pm.macros[pm.macroCount];
+        mc.btn = FreeTurboBtn(pm);
+        SetTurbo(mc, 1u << (mc.btn < PAD_CELLS ? mc.btn : 7), 10);
+        pm.macroCount++;
+        OpenEditor(pm, pm.macroCount - 1);
+    }
+    if (pm.editMacro >= 0) PadEditorPage(pm, now, io, overlay ? 0u : newBits);
+    if (pm.editMacro < 0)  PadMainPage(pm, now, io, overlay ? 0u : newBits);
+    if (overlay) {
+        s_blockHits = false;
+        if (asking) {
+            char line[160];
+            int c;
+            if (s_pendCell >= 0) {
+                char btn[48];
+                BtnLabel(pm, s_pendBtn, btn);
+                _snprintf(line, sizeof(line) - 1, Tr(STR_BIND_CONFIRM_FMT), PadName(s_pendCell), btn);
+                line[sizeof(line) - 1] = 0;
+                c = DrawUiGlossyConfirm(Tr(STR_BIND_CONFIRM_T), line, Tr(STR_BIND_OK), Tr(STR_BIND_CANCEL), screenW, screenH);
+                if (c == 1) { PadAssign(pm, s_pendCell, s_pendBtn); pm.reqSaveButtons = true; }
+                if (c != 0) s_pendCell = -1;
+            } else {
+                _snprintf(line, sizeof(line) - 1, Tr(STR_PADWIZ_CONFIRM_FMT), s_wizCount);
+                line[sizeof(line) - 1] = 0;
+                c = DrawUiGlossyConfirm(Tr(STR_PADWIZ_CONFIRM_T), line, Tr(STR_BIND_OK), Tr(STR_BIND_CANCEL), screenW, screenH);
+                if (c == 1) pm.reqSaveButtons = true;
+                if (c == 2) {
+                    for (int i = 0; i < PAD_CELLS; i++) pm.btnIdx[i] = s_wizOldIdx[i];
+                    for (int j = 0; j < pm.macroCount && j < PAD_MACROS_MAX; j++) pm.macros[j].btn = s_wizOldMacroBtn[j];
+                }
+                if (c != 0) { s_wizAsk = false; s_wizCount = 0; }
+            }
+        } else if (pm.showFirstTime) {
+            if (PadOverlay(Tr(STR_PAD_FIRST_T), Tr(STR_PAD_FIRST_TEXT), Tr(STR_PAD_FIRST_OK))) { pm.showFirstTime = false; pm.reqFirstTimeSeen = true; }
+        } else if (PadOverlay(Tr(STR_PAD_HELP_T), Tr(STR_PAD_HELP_TEXT), Tr(STR_PAD_FIRST_OK))) {
+            pm.showHelp = false;
+        }
+    }
 
     // ---- footer: version and plugin state ----------------------------------------
     {

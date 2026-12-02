@@ -1,4 +1,5 @@
 #pragma once
+#include <string>
 #include <stdint.h>
 
 struct InputStateSnapshot {
@@ -11,9 +12,10 @@ struct InputStateSnapshot {
     InputStateSnapshot()
         : keyCode(-1), mouseButton(-1), mouseDX(0), mouseDY(0),
           mouseButtonsMask(0), wheelDelta(0), rawLen(0), tick(0), rawSeq(0), hasRawSeq(false), valid(false),
-          hasDevs(false), devCount(0), padBtn(0), hasPadBtn(false) {
+          hasDevs(false), devCount(0), padBtn(0), hasPadBtn(false), hasXBtn(false) {
         for (int i = 0; i < 16; i++) raw[i] = 0;
-        for (int i = 0; i < 4; i++) { devType[i] = 0; devVid[i] = devPid[i] = 0; }
+        for (int i = 0; i < 8; i++) { devType[i] = 0; devVid[i] = devPid[i] = 0; }
+        for (int i = 0; i < 4; i++) xBtn[i] = 0;
     }
 
     int32_t keyCode;      // HID keycode of the key currently held on the
@@ -59,15 +61,23 @@ struct InputStateSnapshot {
     // ancien qui n'ecrit pas ce champ (on retombe alors sur l'ancien critere).
     bool     hasDevs;
     int      devCount;
-    char     devType[4];
-    uint16_t devVid[4];
-    uint16_t devPid[4];
+    // 8 entries since 2026-11-28: keyboard, mouse, USB pads and up to 4 original
+    // Xbox controllers ('x', vid 0000, pid 3601..3604 = player 1..4).
+    char     devType[8];
+    uint16_t devVid[8];
+    uint16_t devPid[8];
 
     // "padBtn" (hex string, bit n = button idx n held on the first USB pad), from
     // a plugin that writes it; hasPadBtn = false otherwise. 'c' entries in devs
     // are USB controllers (the plugin lists keyboards 'k', mice 'm', pads 'c').
     uint32_t padBtn;
     bool     hasPadBtn;
+
+    // "xBtn" (2026-11-28): raw held cells (bit i = cell i of kPadFieldNames) of
+    // each original Xbox controller, xBtn[0] = player 1. hasXBtn = false with an
+    // older plugin or when none was read.
+    uint32_t xBtn[4];
+    bool     hasXBtn;
 
     uint32_t tick;        // plugin.xex's GetTickCount() at write time
     // Numero du dernier rapport souris recu par le plugin (2026-09-25). Change
@@ -94,3 +104,5 @@ struct InputStateSnapshot {
 // instead, since HDD:\ doesn't exist off-console.
 InputStateSnapshot ReadInputState();
 InputStateSnapshot ReadInputState(const char* path);
+// The same JSON from memory (live_input.h), when the plugin publishes it there.
+InputStateSnapshot ParseInputState(const std::string& content);

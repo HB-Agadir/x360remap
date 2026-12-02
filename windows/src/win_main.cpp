@@ -30,6 +30,8 @@
 #include "sync.h"
 #include "ui_win.h"
 #include "camfinder_win.h"
+#include "xenia_play_win.h"
+#include "studio_flow_win.h"
 
 extern LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
@@ -382,7 +384,7 @@ int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int showCmd) {
     // --data-dir=<folder>: keep settings and working copy there (tests, or
     // several consoles side by side).
     // The other options exist for screenshots and checks without a mouse:
-    //   --tab=0..4  --open=connection|aim|game|camfinder[-running|-found|-failed]|logs|advanced|shortcuts
+    //   --tab=0..5  --open=connection|aim|game|camfinder[-running|-found|-failed]|play-<waiting|playing|nocamera|failed>|logs|advanced|shortcuts
     //   --game=<Title ID hex>  --width=<client width>  --no-connect
     //   --screenshot=<file.bmp> [--after=<seconds>]   (renders, saves, quits)
     std::string dataDir, optOpen, watchDir;
@@ -487,10 +489,11 @@ int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int showCmd) {
     if (plat::Settings().autoConnect && plat::Settings().consoleIp[0] && !optNoConnect) consync::Pull();
     if (plat::Settings().checkUpdates && !optNoConnect) consync::CheckForUpdate();   // off unless the user turned it on
     if (optTab >= 0) ModelSetTab(optTab);
+    else ModelSetTab(StudioStartTab(plat::Settings().destination));   // Xenia only: the Direct aim page
     if (optGame) ModelSelectGame(optGame);
     if (!optOpen.empty()) UiWinOpenDialog(optOpen.c_str());
     // First start (no console known yet): the install wizard opens by itself.
-    else if (!plat::Settings().consoleIp[0] && g_shotPath.empty()) UiWinOpenDialog("wizard");
+    else if (StudioAutoWizard(plat::Settings().destination, !plat::Settings().consoleIp[0]) && g_shotPath.empty()) UiWinOpenDialog("wizard");
     if (!g_shotPath.empty()) { ModelSkipSplash(); showCmd = SW_SHOWNOACTIVATE; }
 
     g_ready = true;
@@ -511,6 +514,7 @@ int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int showCmd) {
 
     g_ready = false;
     CamFinderShutdown();
+    XeniaPlayShutdown();   // direct aim in Xenia: pointer back, loop ended
     consync::Stop();
     plat::SaveSettings();
     ModelShutdown();

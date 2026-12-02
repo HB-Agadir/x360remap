@@ -142,24 +142,24 @@ static const GlRect GL_BadgeMWDOWN = { 1024.0f, 306.0f, 24.0f, 24.0f };
 static const GlRect GL_CaseAjouter = { 1104.0f, 298.0f, 132.0f, 40.0f };
 static const GlRect GL_IcoAjouter = { 1116.0f, 304.0f, 30.0f, 29.0f };
 static const GlRect GL_TxtAjouter = { 1186.0f, 318.0f, 0.0f, 0.0f };
-static const GlRect GL_GroupeCurseurs = { 956.0f, 348.0f, 286.0f, 284.0f };
-static const GlRect GL_TxtCurseur0 = { 966.0f, 368.0f, 0.0f, 0.0f };
-static const GlRect GL_Rail0 = { 966.0f, 392.0f, 266.0f, 6.0f };
-static const GlRect GL_Rempli0 = { 966.0f, 392.0f, 266.0f, 6.0f };
-static const GlRect GL_Poignee0 = { 1062.0f, 385.0f, 20.0f, 20.0f };
-static const GlRect GL_TxtCurseur1 = { 966.0f, 434.0f, 0.0f, 0.0f };
-static const GlRect GL_Rail1 = { 966.0f, 458.0f, 266.0f, 6.0f };
-static const GlRect GL_Rempli1 = { 966.0f, 458.0f, 266.0f, 6.0f };
-static const GlRect GL_Poignee1 = { 987.0f, 451.0f, 20.0f, 20.0f };
-static const GlRect GL_TxtCurseur2 = { 966.0f, 500.0f, 0.0f, 0.0f };
-static const GlRect GL_Rail2 = { 966.0f, 524.0f, 266.0f, 6.0f };
-static const GlRect GL_Rempli2 = { 966.0f, 524.0f, 266.0f, 6.0f };
-static const GlRect GL_Poignee2 = { 1022.0f, 517.0f, 20.0f, 20.0f };
-static const GlRect GL_TxtCurseur3 = { 966.0f, 566.0f, 0.0f, 0.0f };
-static const GlRect GL_Rail3 = { 966.0f, 590.0f, 266.0f, 6.0f };
-static const GlRect GL_Rempli3 = { 966.0f, 590.0f, 266.0f, 6.0f };
-static const GlRect GL_Poignee3 = { 1035.0f, 583.0f, 20.0f, 20.0f };
-static const GlRect GL_TxtDpi = { 1099.0f, 616.0f, 0.0f, 0.0f };
+static const GlRect GL_GroupeCurseurs = { 956.0f, 394.0f, 286.0f, 238.0f };
+static const GlRect GL_TxtCurseur0 = { 966.0f, 414.0f, 0.0f, 0.0f };
+static const GlRect GL_Rail0 = { 966.0f, 438.0f, 266.0f, 6.0f };
+static const GlRect GL_Rempli0 = { 966.0f, 438.0f, 266.0f, 6.0f };
+static const GlRect GL_Poignee0 = { 1062.0f, 431.0f, 20.0f, 20.0f };
+static const GlRect GL_TxtCurseur1 = { 966.0f, 467.0f, 0.0f, 0.0f };
+static const GlRect GL_Rail1 = { 966.0f, 491.0f, 266.0f, 6.0f };
+static const GlRect GL_Rempli1 = { 966.0f, 491.0f, 266.0f, 6.0f };
+static const GlRect GL_Poignee1 = { 987.0f, 484.0f, 20.0f, 20.0f };
+static const GlRect GL_TxtCurseur2 = { 966.0f, 520.0f, 0.0f, 0.0f };
+static const GlRect GL_Rail2 = { 966.0f, 544.0f, 266.0f, 6.0f };
+static const GlRect GL_Rempli2 = { 966.0f, 544.0f, 266.0f, 6.0f };
+static const GlRect GL_Poignee2 = { 1022.0f, 537.0f, 20.0f, 20.0f };
+static const GlRect GL_TxtCurseur3 = { 966.0f, 573.0f, 0.0f, 0.0f };
+static const GlRect GL_Rail3 = { 966.0f, 597.0f, 266.0f, 6.0f };
+static const GlRect GL_Rempli3 = { 966.0f, 597.0f, 266.0f, 6.0f };
+static const GlRect GL_Poignee3 = { 1035.0f, 590.0f, 20.0f, 20.0f };
+static const GlRect GL_TxtDpi = { 1099.0f, 620.0f, 0.0f, 0.0f };
 static const GlRect GL_TxtVersionBas = { 42.0f, 674.0f, 0.0f, 0.0f };
 static const GlRect GL_DotPlugin = { 98.0f, 669.0f, 10.0f, 10.0f };
 static const GlRect GL_TxtPluginBas = { 116.0f, 674.0f, 0.0f, 0.0f };
@@ -187,7 +187,8 @@ static const GlRect GL_BadgeAideBACK = { 1062.4f, 661.0f, 38.0f, 26.0f };
 
 // Grille clavier : 3 colonnes x 7 lignes, ordre de l'assistant colonne par colonne.
 static const float GL_KGRID_DX = 118.0f, GL_KGRID_DY = 53.0f;
-// Grille souris : 2 colonnes.
+// Grille souris : 2 colonnes, 4 rangees depuis la 1.4.2 (boutons lateraux) ; le bloc des
+// curseurs est descendu d'une rangee et raccourci (SlidersPanel).
 static const float GL_MGRID_DX = 142.0f, GL_MGRID_DY = 46.0f;
 
 // Ou chaque bouton s'allume sur la manette (index = case de la grille).

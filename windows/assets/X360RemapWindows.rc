@@ -1,6 +1,10 @@
 // Icon 1: loaded by win_main.cpp for the window and shown by Explorer for the exe.
 1 ICON "X360RemapWindows.ico"
 
+// The X360Remap pad for Xenia: xenia_pad_win.cpp writes it as xinput1_4.dll next to Xenia.
+// Built first (XInputPad project reference), path relative to this folder.
+X360REMAP_PAD RCDATA "..\\..\\..\\xenia-camera-finder\\xinput_pad\\bin\\xinput1_4.dll"
+
 // File details shown by Explorer (and read by antivirus engines: an exe
 // without them scores as suspicious). Keep in step with kWinAppVersion.
 1 VERSIONINFO

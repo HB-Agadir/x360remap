@@ -1,0 +1,69 @@
+#pragma once
+// Live input block of the plugin, read from memory (2026-11-30).
+// Tester Kasara: the plugin's working folder was its own X360R: link, where it
+// does not write input_state.json (it froze the console), so the Studio had no
+// mouse / keyboard. The plugin also keeps that JSON in a LiveInputBlock inside
+// its image (X360Remap/main.cpp, PublishLiveInput). Same layout on both sides:
+// change both together.
+// Header only, no console API: tested with g++ (tests/test_live_input.cpp).
+#include <stdint.h>
+#include <string.h>
+
+struct LiveInputBlock {
+    uint32_t magic1, magic2;      // 'X36R' 'LIVE'
+    LiveInputBlock* self;         // its own address, set by the plugin at run time
+    volatile int32_t seq;         // odd while being written
+    volatile int32_t len;
+    char json[768];
+};
+
+static const uint32_t kLiveMagic1 = 0x58333652, kLiveMagic2 = 0x4C495645;
+
+// Finds the block in [base, base + size). pageOk(p) says whether the 4 KB page
+// holding p can be read. The self check means a copy of the magic words
+// elsewhere (or the plugin's initial data) never matches.
+template <class PageOk>
+const LiveInputBlock* LiFind(const unsigned char* base, uint32_t size, PageOk pageOk) {
+    if (!base || size < sizeof(LiveInputBlock)) return 0;
+    const uint32_t step = sizeof(uint32_t);
+    const uintptr_t start = ((uintptr_t)base + step - 1) & ~(uintptr_t)(step - 1);
+    const uintptr_t end = (uintptr_t)base + size - sizeof(LiveInputBlock);
+    uintptr_t okPage = 1, badPage = 1;   // last page checked (1 = none)
+    for (uintptr_t p = start; p <= end; p += step) {
+        const uintptr_t page = p & ~(uintptr_t)0xFFF;
+        if (page == badPage) { p = page + 0x1000 - step; continue; }
+        if (page != okPage) {
+            if (!pageOk((const void*)page)) { badPage = page; p = page + 0x1000 - step; continue; }
+            okPage = page;
+        }
+        const uint32_t* w = (const uint32_t*)p;
+        if (w[0] != kLiveMagic1) continue;
+        // The block may straddle a page: check its last byte's page too.
+        const uintptr_t last = (p + sizeof(LiveInputBlock) - 1) & ~(uintptr_t)0xFFF;
+        if (last != page && !pageOk((const void*)last)) continue;
+        const LiveInputBlock* b = (const LiveInputBlock*)p;
+        if (b->magic2 == kLiveMagic2 && b->self == b) return b;
+    }
+    return 0;
+}
+
+// Copies the JSON under the sequence lock. Returns its length (0 = nothing
+// stable yet); out is 0-terminated.
+inline int LiCopy(const LiveInputBlock* b, char* out, int cap) {
+    if (!b || !out || cap <= 1) return 0;
+    for (int tries = 0; tries < 16; tries++) {
+        const int32_t s1 = b->seq;
+        if (s1 & 1) continue;
+#ifdef _XBOX
+        __lwsync();
+#endif
+        const int32_t n = b->len;
+        if (n <= 0 || n >= cap || n > (int32_t)sizeof(b->json)) return 0;
+        memcpy(out, b->json, n);
+#ifdef _XBOX
+        __lwsync();
+#endif
+        if (b->seq == s1) { out[n] = '\0'; return n; }
+    }
+    return 0;
+}

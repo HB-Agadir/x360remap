@@ -23,10 +23,15 @@
 #include "../src/update_win.h"
 #include "../src/platform_win.h"
 #include "../src/key_capture_win.h"
+#include "../src/xenia_games_win.h"
+#include "../src/xenia_pad_win.h"
+#include "../src/studio_flow_win.h"
+#include "../src/pad_profile_win.h"
 #include "../../X360Remap/mapping.h"
 #include "../../X360Remap/hud_layout.h"
 #include "../../X360Remap/camera_learn.h"
 #include "../../application/config_writer.h"
+#include "../src/status_devices_win.h"
 
 static int g_failed = 0, g_passed = 0;
 #define CHECK(cond) do { if (cond) g_passed++; else { g_failed++; printf("FAILED line %d: %s\n", __LINE__, #cond); } } while (0)
@@ -577,8 +582,256 @@ void TestPickMovedConsole() {
     CHECK(PickMovedConsole(std::vector<FoundFtp>(), "192.168.1.102").empty());
 }
 
+// Devices of X360Remap_status.json (2026-11-28): original Xbox controllers listed first.
+static void TestStatusDevices() {
+    CHECK(StatusDeviceKind("keyboard") == 'k' && StatusDeviceKind("mouse") == 'm');
+    CHECK(StatusDeviceKind("controller") == 'c' && StatusDeviceKind("xbox") == 'x' && StatusDeviceKind("tablet") == 0);
+    const char devs[3] = { 'c', 'x', 'k' };
+    const uint16_t vids[3] = { 0x0079, 0x0000, 0x046D }, pids[3] = { 0x0006, 0x3601, 0xC33A };
+    uint16_t v[4], p[4];
+    const int n = PadsXboxFirst(devs, vids, pids, 3, v, p, 4);
+    CHECK(n == 2 && v[0] == 0 && p[0] == 0x3601 && v[1] == 0x79 && p[1] == 6);
+}
+
+// ---------------------------------------------------------------------------
+// Xenia files of the Direct aim page (xenia_games_win.cpp)
+static void PutBe32(uint8_t* p, uint32_t v) { p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v; }
+static void PutLe32(uint8_t* p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24); }
+
+// A minimal XEX2 header: two optional headers, the second the execution info.
+static std::vector<uint8_t> FakeXex(uint32_t titleId) {
+    std::vector<uint8_t> x(0x200, 0);
+    memcpy(&x[0], "XEX2", 4);
+    PutBe32(&x[0x14], 2);
+    PutBe32(&x[0x18], 0x00010001); PutBe32(&x[0x1C], 0);
+    PutBe32(&x[0x20], 0x00040006); PutBe32(&x[0x24], 0x100);
+    PutBe32(&x[0x100 + 0x0C], titleId);
+    return x;
+}
+
+static std::string TempPath(const char* name) {
+    char dir[MAX_PATH];
+    GetTempPathA(MAX_PATH, dir);
+    return std::string(dir) + name;
+}
+
+static void WriteBytes(const std::string& path, const std::vector<uint8_t>& b) {
+    std::ofstream f(path, std::ios::binary);
+    f.write((const char*)b.data(), (std::streamsize)b.size());
+}
+
+static void TestRecentToml() {
+    const std::string t =
+        "[0]\nlast_run_time = 1795433804\npath = 'D:\\xbox\\ISO\\Metro 2033 (extrait)\\Default.xex'\ntitle_name = 'Metro 2033'\n\n"
+        "[1]\nlast_run_time = 7\npath = \"D:\\\\xbox\\\\Assassin's Creed\\\\default.xex\"\ntitle_name = \"Assassin's Creed\"\n\n"
+        "[2]\nlast_run_time = 9\ntitle_name = 'No path'\n\n"
+        "[3]\r\npath = 'C:\\a.xex'\r\ntitle_name = 'Modern Warfare\xC2\xAE 3'\r\n";
+    const std::vector<XeniaGame> g = ParseRecentToml(t);
+    CHECK(g.size() == 3);
+    if (g.size() == 3) {
+        CHECK(g[0].path == "D:\\xbox\\ISO\\Metro 2033 (extrait)\\Default.xex");
+        CHECK(g[0].name == "Metro 2033" && g[0].lastRun == 1795433804LL);
+        CHECK(g[1].path == "D:\\xbox\\Assassin's Creed\\default.xex");
+        CHECK(g[1].name == "Assassin's Creed" && g[1].lastRun == 7);
+        CHECK(g[2].path == "C:\\a.xex" && g[2].name == "Modern Warfare\xC2\xAE 3");   // CRLF, UTF-8 kept
+    }
+    CHECK(ParseRecentToml("garbage = = \n[[[").empty());
+    CHECK(ParseRecentToml("").empty());
+}
+
+static void TestTitleIdXex() {
+    const std::vector<uint8_t> x = FakeXex(0x54510842);
+    CHECK(TitleIdFromXex(x.data(), x.size()) == 0x54510842);
+    std::vector<uint8_t> bad = x; bad[3] = '1';
+    CHECK(TitleIdFromXex(bad.data(), bad.size()) == 0);                 // not XEX2
+    bad = x; PutBe32(&bad[0x24], 0x1F8);
+    CHECK(TitleIdFromXex(bad.data(), bad.size()) == 0);                 // execution info past the end
+    bad = x; PutBe32(&bad[0x14], 0x10000000);
+    CHECK(TitleIdFromXex(bad.data(), bad.size()) == 0);                 // header count past the end
+    CHECK(TitleIdFromXex(x.data(), 10) == 0);
+    CHECK(TitleIdFromXex(nullptr, 0) == 0);
+}
+
+static void TestTitleIdIso() {
+    // XDVDFS image, partition at 0: volume descriptor at sector 32, root table at 34
+    // (a folder, then DEFAULT.XEX), the executable at sector 36.
+    const uint32_t S = 2048;
+    std::vector<uint8_t> iso(38 * S, 0);
+    memcpy(&iso[32 * S], "MICROSOFT*XBOX*MEDIA", 20);
+    PutLe32(&iso[32 * S + 20], 34);
+    PutLe32(&iso[32 * S + 24], S);
+    memset(&iso[34 * S], 0xFF, S);
+    uint8_t* e = &iso[34 * S];
+    const char* dir = "media";
+    memset(e, 0, 14); PutLe32(e + 4, 37); PutLe32(e + 8, S); e[12] = 0x10; e[13] = 5; memcpy(e + 14, dir, 5);
+    e += (14 + 5 + 3) & ~3;
+    memset(e, 0, 14); PutLe32(e + 4, 36); PutLe32(e + 8, 0x200); e[12] = 0x20; e[13] = 11; memcpy(e + 14, "DEFAULT.XEX", 11);
+    const std::vector<uint8_t> xex = FakeXex(0x425307D3);
+    memcpy(&iso[36 * S], xex.data(), xex.size());
+    const std::string isoPath = TempPath("x360remap_test_game.iso");
+    WriteBytes(isoPath, iso);
+    CHECK(TitleIdFromFile(isoPath) == 0x425307D3);
+
+    const std::string xexPath = TempPath("x360remap_test_default.xex");
+    WriteBytes(xexPath, FakeXex(0x54510842));
+    CHECK(TitleIdFromFile(xexPath) == 0x54510842);
+
+    const std::string zeros = TempPath("x360remap_test_zeros.iso");
+    WriteBytes(zeros, std::vector<uint8_t>(40 * S, 0));
+    CHECK(TitleIdFromFile(zeros) == 0);                                 // no XDVDFS magic
+    CHECK(TitleIdFromFile(TempPath("x360remap_no_such_file.iso")) == 0);
+    CHECK(TitleIdFromFile("Q:\\removed drive\\game.iso") == 0);
+
+    // LoadXeniaGames: recent.toml next to the exe, Title IDs filled (0 when unreadable).
+    const std::string dirPath = TempPath("x360remap_test_xenia\\");
+    CreateDirectoryA(dirPath.c_str(), nullptr);
+    {
+        std::ofstream r(dirPath + "recent.toml", std::ios::binary);
+        r << "[0]\npath = '" << xexPath << "'\ntitle_name = 'Metro 2033'\n\n[1]\npath = 'Q:\\gone.iso'\ntitle_name = 'Gone'\n";
+    }
+    const std::vector<XeniaGame> games = LoadXeniaGames(dirPath + "xenia_canary.exe");
+    CHECK(games.size() == 2);
+    if (games.size() == 2) CHECK(games[0].titleId == 0x54510842 && games[1].titleId == 0);
+    DeleteFileA(isoPath.c_str()); DeleteFileA(xexPath.c_str()); DeleteFileA(zeros.c_str());
+}
+
+static void TestXeniaKind() {
+    CHECK(XeniaKindOf("C:\\x\\xenia_canary.exe") == XENIA_CANARY);
+    CHECK(XeniaKindOf("C:\\x\\XENIA_CANARY.EXE") == XENIA_CANARY);
+    CHECK(XeniaKindOf("D:\\y\\xenia_canary_mousehook.exe") == XENIA_MOUSEHOOK);
+    CHECK(XeniaKindOf("xenia.exe") == XENIA_CANARY);
+    CHECK(XeniaKindOf("C:\\Windows\\notepad.exe") == XENIA_UNKNOWN);
+    CHECK(XeniaKindOf("") == XENIA_UNKNOWN);
+}
+
+static void TestXeniaCommandLine() {
+    CHECK(XeniaCommandLine(L"C:\\Jeux\\X\u00e9nia\\xenia_canary.exe", L"D:\\Jeux\\M\u00e9tro 2033\\Default.xex") ==
+          L"\"C:\\Jeux\\X\u00e9nia\\xenia_canary.exe\" --hid=xinput \"D:\\Jeux\\M\u00e9tro 2033\\Default.xex\"");
+    CHECK(XeniaCommandLine(L"C:\\x\\xenia_canary.exe", L"") == L"\"C:\\x\\xenia_canary.exe\" --hid=xinput");
+    CHECK(XeniaWide("D:\\M\xC3\xA9tro") == L"D:\\M\u00e9tro");                 // UTF-8 -> UTF-16
+}
+
+// ---------------------------------------------------------------------------
+// X360Remap pad next to Xenia (xenia_pad_win.cpp)
+static std::string ReadBytes(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+}
+
+static void TestPadClassify() {
+    const std::string ours = "MZ\x90 X360Remap pad loaded by %s v2";
+    CHECK(PadClassify("", ours) == PAD_NONE);
+    CHECK(PadClassify(ours, ours) == PAD_CURRENT);
+    CHECK(PadClassify("MZ\x90 X360Remap pad loaded by %s v1", ours) == PAD_OLD);
+    CHECK(PadClassify("MZ\x90 x360ce", ours) == PAD_FOREIGN);
+}
+
+// The spec: "installe la manette si besoin (demande la première fois)" (review 2026-11-23).
+static void TestPadNeedsConsent() {
+    CHECK(PadNeedsConsent(PAD_NONE));
+    CHECK(PadNeedsConsent(PAD_FOREIGN));      // another tool's DLL is moved aside: ask
+    CHECK(!PadNeedsConsent(PAD_OLD));         // our own, older: updated silently
+    CHECK(!PadNeedsConsent(PAD_CURRENT));
+}
+
+static void TestPadInstall() {
+    const std::string dir = TempPath("x360remap_test_pad\\");
+    CreateDirectoryA(dir.c_str(), nullptr);
+    const std::string dll = dir + "xinput1_4.dll", backup = dll + ".before_x360remap";
+    DeleteFileA(dll.c_str()); DeleteFileA(backup.c_str()); DeleteFileA((backup + ".2").c_str());
+    std::string err;
+    CHECK(PadInstallBytes(dir, "MZ X360Remap pad v1", err));                 // nothing there: written
+    CHECK(ReadBytes(dll) == "MZ X360Remap pad v1" && GetFileAttributesA(backup.c_str()) == INVALID_FILE_ATTRIBUTES);
+    WriteBytes(dll, std::vector<uint8_t>{ 'M', 'Z', ' ', 'x', '3', '6', '0', 'c', 'e' });
+    CHECK(PadInstallBytes(dir, "MZ X360Remap pad v2", err));                 // a foreign file is kept
+    CHECK(ReadBytes(dll) == "MZ X360Remap pad v2" && ReadBytes(backup) == "MZ x360ce");
+    CHECK(PadInstallBytes(dir, "MZ X360Remap pad v3", err));                 // ours, older: replaced, backup untouched
+    CHECK(ReadBytes(dll) == "MZ X360Remap pad v3" && ReadBytes(backup) == "MZ x360ce");
+    WriteBytes(dll, std::vector<uint8_t>{ 'M', 'Z', ' ', 'o', 't', 'h', 'e', 'r' });
+    CHECK(PadInstallBytes(dir.substr(0, dir.size() - 1), "MZ X360Remap pad v3", err));   // no final backslash
+    CHECK(ReadBytes(backup) == "MZ x360ce" && ReadBytes(backup + ".2") == "MZ other");  // first backup never overwritten
+    CHECK(!PadInstallBytes(TempPath("x360remap_no_such_dir\\"), "MZ X360Remap pad v3", err) && !err.empty());
+    CHECK(!PadLoadedIn(GetCurrentProcessId(), dir));
+}
+
+// Waiting for the game after "Play in Xenia" (xenia_play_win.cpp polls every 500 ms).
+static void TestPlayWaitDecision() {
+    CHECK(PlayDecideWait(false, 0, 0x54510842, 1000, 120000) == PLAYWAIT_MORE);
+    CHECK(PlayDecideWait(true, 0, 0x54510842, 1000, 120000) == PLAYWAIT_MORE);              // Xenia up, no game yet
+    CHECK(PlayDecideWait(true, 0x54510842, 0x54510842, 9000, 120000) == PLAYWAIT_READY);
+    CHECK(PlayDecideWait(true, 0x415608CB, 0x54510842, 9000, 120000) == PLAYWAIT_OTHER_GAME);
+    CHECK(PlayDecideWait(true, 0x415608CB, 0, 9000, 120000) == PLAYWAIT_READY);             // Title ID unknown: the running game
+    CHECK(PlayDecideWait(false, 0, 0x54510842, 120000, 120000) == PLAYWAIT_TIMEOUT);
+    CHECK(PlayDecideWait(true, 0x54510842, 0x54510842, 130000, 120000) == PLAYWAIT_READY);  // ready wins over the clock
+}
+
+// Start of the Studio: "where do you want to play?" (studio_flow_win.cpp).
+static void TestStudioFlow() {
+    CHECK(!StudioAskPcDevices(2, true, 3));    // Xenia only: never the console devices question
+    CHECK(!StudioAskPcDevices(1, false, 3));   // console path, console not connected yet
+    CHECK(!StudioAskPcDevices(1, true, 0));    // nothing to ask
+    CHECK(StudioAskPcDevices(1, true, 2));
+    CHECK(StudioAskPcDevices(3, true, 1));
+    CHECK(!StudioAskPcDevices(0, true, 2));    // not chosen yet: the welcome comes first
+    CHECK(StudioStartTab(1) == 0 && StudioStartTab(2) == 5 && StudioStartTab(3) == 0 && StudioStartTab(0) == 0);
+    CHECK(StudioShowWelcome(0) && !StudioShowWelcome(1) && !StudioShowWelcome(2) && !StudioShowWelcome(3));
+    // Keyboards / mice of this PC on the Keyboard & mouse page (answer: 1 same as console, 0 no, -1 not asked).
+    CHECK(StudioListPcDevice(1, 1) && !StudioListPcDevice(1, 0) && !StudioListPcDevice(1, -1));
+    CHECK(StudioListPcDevice(2, -1) && StudioListPcDevice(3, 0) && StudioListPcDevice(2, 1));   // Xenia plays with this PC's devices
+    CHECK(!StudioListPcDevice(0, -1));
+    // The console install wizard opens on its own only on a console path without an address.
+    CHECK(StudioAutoWizard(1, true) && StudioAutoWizard(3, true));
+    CHECK(!StudioAutoWizard(2, true) && !StudioAutoWizard(0, true) && !StudioAutoWizard(1, false));
+}
+
+// The user's profile for the X360Remap pad next to Xenia (pad_profile_win.cpp).
+static void TestScanFromHidUsage() {
+    uint16_t scan = 0; bool ext = true;
+    CHECK(ScanFromHidUsage(0x1A, &scan, &ext) && scan == 0x11 && !ext);   // W position
+    CHECK(ScanFromHidUsage(0x52, &scan, &ext) && scan == 0x48 && ext);    // up arrow
+    CHECK(!ScanFromHidUsage(0x00, &scan, &ext));
+}
+
+static void TestBuildPadProfile() {
+    CHECK(LoadMappingsFromJson("[]"));
+    CHECK(SetProfileKeyOverride(0x1532, 0x022B, 0x41560817, 0x1E, KEYACT_X));                 // key "1" -> X in MW2
+    CHECK(SetProfileButtonOverride(0x1E7D, 0x2E22, 0x41560817, 1, &ButtonsReport::y_button));   // right button -> Y in MW2
+    const std::string t = BuildPadProfile(FindMapping(0x1532, 0x022B), FindMapping(0x1E7D, 0x2E22));
+    CHECK(t.compare(0, 16, "x360remap-pad 1\n") == 0 || t.compare(0, 17, "x360remap-pad 1\r\n") == 0);
+    CHECK(t.find("[default]") != std::string::npos);
+    CHECK(t.find("key 11 0 LSTICK_UP") != std::string::npos);       // default layout: W
+    CHECK(t.find("mouse 0 RT") != std::string::npos && t.find("mouse 1 LT") != std::string::npos);
+    const size_t title = t.find("[title 41560817]");
+    CHECK(title != std::string::npos);
+    CHECK(t.find("key 2 0 X", title) != std::string::npos);        // the override, in the game's section
+    CHECK(t.find("mouse 1 Y", title) != std::string::npos);
+    CHECK(t.find("key 1C 0 A") != std::string::npos);               // Enter = A, as the plugin always adds
+    // Plugin indices: 3 / 4 wheel (not readable by the pad), 5 / 6 side buttons -> pad 3 / 4 (review 2026-11-24).
+    CHECK(SetProfileButtonOverride(0x1E7D, 0x2E22, 0x54510842, 5, &ButtonsReport::x_button));
+    CHECK(SetProfileButtonOverride(0x1E7D, 0x2E22, 0x54510842, 3, &ButtonsReport::b_button));
+    const std::string w = BuildPadProfile(FindMapping(0x1532, 0x022B), FindMapping(0x1E7D, 0x2E22));
+    const size_t metro = w.find("[title 54510842]");
+    CHECK(metro != std::string::npos && w.find("mouse 3 X", metro) != std::string::npos);
+    CHECK(w.find("mouse 3 B") == std::string::npos);
+    const std::string none = BuildPadProfile(nullptr, nullptr);       // no device chosen: the default layout
+    CHECK(none.find("key 11 0 LSTICK_UP") != std::string::npos && none.find("[title") == std::string::npos);
+    CHECK(LoadMappingsFromJson("[]"));
+}
+
 int main(int argc, char** argv) {
     TestKeyTable();
+    TestScanFromHidUsage();
+    TestBuildPadProfile();
+    TestStudioFlow();
+    TestPlayWaitDecision();
+    TestPadClassify();
+    TestPadNeedsConsent();
+    TestPadInstall();
+    TestRecentToml();
+    TestTitleIdXex();
+    TestTitleIdIso();
+    TestXeniaKind();
+    TestXeniaCommandLine();
     TestPickMovedConsole();
     TestSettingsRoundTrip();
     TestRemoteGuards();
@@ -607,6 +860,7 @@ int main(int argc, char** argv) {
         }
     }
     TestHudLayout();
+    TestStatusDevices();
     if (argc >= 3 && strcmp(argv[1], "ftp") == 0) {
         TestFtp(atoi(argv[2]));
         // fake xbdm on port + 1000 (run_tests.ps1): the reboot request

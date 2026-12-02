@@ -38,6 +38,36 @@ std::string RepoFromReleasesUrl() {
 
 }  // namespace
 
+bool HttpPostText(const std::string& url, const std::string& body, std::string& err) {
+    URL_COMPONENTS uc;
+    memset(&uc, 0, sizeof(uc));
+    uc.dwStructSize = sizeof(uc);
+    wchar_t host[256] = L"", path[2048] = L"";
+    uc.lpszHostName = host; uc.dwHostNameLength = 256;
+    uc.lpszUrlPath = path;  uc.dwUrlPathLength = 2048;
+    const std::wstring wurl = Widen(url);
+    if (!WinHttpCrackUrl(wurl.c_str(), 0, 0, &uc) || uc.nScheme != INTERNET_SCHEME_HTTPS) { err = "invalid URL"; return false; }
+    bool ok = false;
+    HINTERNET s = WinHttpOpen(L"X360RemapStudio-Windows", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    HINTERNET c = s ? WinHttpConnect(s, host, uc.nPort, 0) : nullptr;
+    HINTERNET r = c ? WinHttpOpenRequest(c, L"POST", path, nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE) : nullptr;
+    if (r) WinHttpSetTimeouts(r, 8000, 8000, 10000, 10000);
+    const wchar_t* headers = L"Content-Type: text/plain; charset=utf-8\r\n";
+    if (r && WinHttpSendRequest(r, headers, (DWORD)-1L, (LPVOID)body.data(), (DWORD)body.size(), (DWORD)body.size(), 0) &&
+        WinHttpReceiveResponse(r, nullptr)) {
+        DWORD status = 0, size = sizeof(status);
+        WinHttpQueryHeaders(r, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX);
+        ok = status == 200;
+        if (!ok) { char buf[32]; sprintf(buf, "HTTP %lu", status); err = buf; }
+    } else {
+        err = "no answer (no Internet?)";
+    }
+    if (r) WinHttpCloseHandle(r);
+    if (c) WinHttpCloseHandle(c);
+    if (s) WinHttpCloseHandle(s);
+    return ok;
+}
+
 bool HttpGet(const std::string& url, std::string& body, std::string& err) {
     body.clear();
     URL_COMPONENTS uc;

@@ -42,3 +42,7 @@ void CamFinderReset();        // back to IDLE (not while running)
 // --open=camfinder-running|found|failed: a fixed view, for screenshots only.
 void CamFinderDemo(const char* which);
 void CamFinderShutdown();     // at exit: cancels a running search and waits a little
+bool CamFinderBusy();         // a search or check is running
+// camera_finder_log.txt in the data folder, opened once for the finder's Log()
+// (the search and "Play in Xenia" share it).
+void CamFinderLogOpen();

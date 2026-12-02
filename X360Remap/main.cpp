@@ -16,16 +16,18 @@
 #include "hid_parser.h"
 #include "usb.h"
 #include "mapping.h"
+#include "xbox_pad.h"   // original Xbox 360 controllers (2026-11-28)
 #include "known_titles.h" // Jalon 7 (suite) - historique des jeux vus, raccourci "sauvegarder depuis le jeu"
 #include "known_devices.h" // Jalon 8 (suite) - historique des peripheriques vus, pour l'ecran de selection d'application.xex
 #include "mouse_calibration.h" // ReadSignedField : lecture des champs aux offsets appris par calibration
 #include "lang.h" // FR/EN pour les notifications XNotifyUI - meme fichier de langue que application/i18n.h
 // Plugin version: log header and X360Remap_status.json (CONTRACT.md).
-#define X360REMAP_VERSION "1.4.1-pre"
+#define X360REMAP_VERSION "1.4.2-pre"
 #include "known_controllers.h" // controllers known in advance (SDL GameControllerDB)
 #include "hud_layout.h"
 #include "hud_font.h"
 #include "hud_art.h"
+#include "log_report.h" // problem report: which log lines are real problems (2026-11-30)
 #include "camera_learn.h" // v1.2.1: camera auto-detection for direct aim (pure logic, tested with g++)
 
 Detour HidAddDeviceDetour;
@@ -528,6 +530,11 @@ static int LogFormat(char* out, int cap, const char* fmt, va_list args) {
 	return pos;
 }
 
+// Problem report (2026-11-30): FileLog keeps the first problem line of the session,
+// ReportPollTick writes it to X360Remap_report_pending.txt and shows one notification.
+static volatile LONG g_reportState = 0;   // 0 none, 3 copying, 1 line kept, 2 handled this session
+static char g_reportLine[256];
+
 void FileLog(const char* fmt, ...) {
 	char line[256];
 	int prefixLen = 0;
@@ -543,6 +550,12 @@ void FileLog(const char* fmt, ...) {
 	line[end] = '\0';
 
 	int lineLen = (int)strlen(line);
+	// Any thread, USB callbacks included: claim the slot once, never block.
+	if (g_reportState == 0 && LogLineIsProblem(line + prefixLen) && InterlockedCompareExchange(&g_reportState, 3, 0) == 0) {
+		memcpy(g_reportLine, line, lineLen + 1);
+		MemoryBarrier();
+		g_reportState = 1;
+	}
 
 	// Mirror every line to DbgPrint as well, so it is visible LIVE over the
 	// network via XBDM (xecli: "rgh debug watch") - the only channel that
@@ -658,21 +671,40 @@ static DWORD g_hudHotkey = 0xE3;   // HID usage; 0xE3 = either Windows key
 static int g_hudStyle = 1;   // 1 = Kenney key images, 0 = drawn keys
 static volatile DWORD g_hudInfoUntil = 0;   // aim settings stay 4 s after a change
 static volatile LONG g_hudFrames = 0;
-static char g_hudStats[40] = "";
+#include "hud_stats.h"
+#include "hud_icons.h"   // HudBigGlyph: the big font plus the panel's icons (characters 1-5)
+// Console info panel: stats_items / stats_vertical / stats_corner. The polling thread
+// fills the unused set of lines and flips g_hudStatSet (same as g_hudCaps).
+static unsigned g_hudStatsItems = HUD_ST_DEFAULT;
+static bool g_hudStatsVertical = false;
+static int g_hudStatsCorner = HUD_CORNER_TR;
+static char g_hudStatLines[2][HUD_ST_MAX][HUD_ST_LINE];
+static int g_hudStatCount[2];
+static volatile int g_hudStatSet = 0;
 // Messages (recording started...), two buffers so the render thread never reads one being written.
 static char g_hudToast[2][56];
 static volatile int g_hudToastSet = 0;
 static volatile DWORD g_hudToastUntil = 0;
 static bool g_overlayProbe = false;
 
-// Texel index of (x, y) in a tiled 32-bit surface (XGAddress2DTiledOffset).
-static DWORD TiledOffset32(DWORD x, DWORD y, DWORD alignedWidth) {
-	const DWORD macro = ((x >> 5) + (y >> 5) * (alignedWidth >> 5)) << 9;
-	const DWORD micro = ((x & 7) + ((y & 6) << 2)) << 2;
-	const DWORD off = macro + ((micro & ~15u) << 1) + (micro & 15) + ((y & 8) << 5) + ((y & 1) << 4);
-	return (((off & ~511u) << 3) + ((off & 448) << 2) + (off & 63) + ((y & 16) << 7) +
-		((((y & 8) >> 2) + (x >> 3)) & 3) * 64) >> 2;
-}
+#include "hud_gpu.h"   // TiledOffset32 and the draw_mode 2 packets
+
+// draw_mode 2: GPU-readable memory for the pixel lists, allocated by the polling thread the
+// first time the mode is chosen (none otherwise). Four lists used in turn, one per frame: a
+// list can still be read by the GPU 2 or 3 frames later, so none is rewritten before that.
+// 50000 pixels a frame, 4 x 600 KB: the 7 info lines (one panel each) with the controller
+// drawing are about 35000 (2026-11-22; 20000 overflowed, then 40000 with one wide panel).
+const DWORD HUD_GPU_LISTS = 4, HUD_GPU_LIST_DWORDS = 150000;
+static volatile DWORD* volatile g_gpuCmd = NULL;
+static volatile DWORD g_gpuCmdPhys = 0;
+// Render thread only.
+static HudGpuList g_gpuList;
+static bool g_gpuOn = false;
+static DWORD g_gpuFrontPhys = 0, g_gpuListPhys = 0, g_gpuNext = 0;
+// For the log (polling thread): frames drawn by the GPU, ring not as expected (drawn by the
+// CPU instead), lists that ran out of room, last ring words seen.
+static volatile LONG g_gpuQueued = 0, g_gpuMismatch = 0, g_gpuCapped = 0;
+static volatile DWORD g_gpuRing0 = 0, g_gpuRing4 = 0, g_gpuLastFront = 0, g_gpuLastDwords = 0;
 
 // The frame being drawn on, from VdSwap's fetch constant (bits as in Xenia's xenos.h:
 // dword_0 pitch / 32 in bits 22-30, tiled in bit 31; dword_1 format in bits 0-5).
@@ -684,7 +716,9 @@ static DWORD g_hudW = 1280, g_hudH = 720, g_hudPitch = 1280;
 
 static void HudPixel(DWORD x, DWORD y, DWORD color) {
 	if (x >= g_hudW || y >= g_hudH) return;
-	volatile DWORD* p = g_hudBase + (g_hudTiled ? TiledOffset32(x, y, g_hudPitch) : y * g_hudPitch + x);
+	const DWORD texel = g_hudTiled ? TiledOffset32(x, y, g_hudPitch) : y * g_hudPitch + x;
+	if (g_gpuOn) { HudGpuWrite(g_gpuList, g_gpuFrontPhys + texel * 4, color); return; }
+	volatile DWORD* p = g_hudBase + texel;
 	*p = color;
 	__dcbf(0, (void*)p);
 }
@@ -700,9 +734,9 @@ static DWORD HudAx(DWORD x) { const int v = (int)x + (int)g_hudW - 1280; return 
 static DWORD HudAy(DWORD y) { const int v = (int)y + (int)g_hudH - 720; return y > 360 ? (DWORD)(v > 0 ? v : 0) : y; }
 
 // Rounded key, leaning right by skew pixels; edges are smoothed.
-static void HudKeyShape(DWORD x, DWORD y, DWORD w, DWORD h, DWORD skew, bool filled, DWORD color) {
+static void HudKeyRow(DWORD x, DWORD y, DWORD w, DWORD h, DWORD skew, bool filled, DWORD color, DWORD j) {
 	static const DWORD kInset[5] = { 5, 3, 2, 1, 1 };
-	for (DWORD j = 0; j < h; j++) {
+	{
 		const DWORD lean = skew * 16 * (h - 1 - j) / (h - 1);    // 1/16 pixel
 		const DWORD frac = lean & 15, base = x + (lean >> 4);
 		DWORD inset = 0;
@@ -719,6 +753,9 @@ static void HudKeyShape(DWORD x, DWORD y, DWORD w, DWORD h, DWORD skew, bool fil
 		HudBlend(left, y + j, color, 15 - frac);
 		HudBlend(right, y + j, color, frac ? frac : 15);
 	}
+}
+static void HudKeyShape(DWORD x, DWORD y, DWORD w, DWORD h, DWORD skew, bool filled, DWORD color) {
+	for (DWORD j = 0; j < h; j++) HudKeyRow(x, y, w, h, skew, filled, color, j);
 }
 
 static DWORD HudText(DWORD x, DWORD y, const char* text, DWORD color, bool small) {
@@ -739,7 +776,9 @@ static DWORD HudTextWidth(const char* text, bool small) {
 	DWORD w = 0;
 	for (; *text; text++) {
 		const unsigned char ch = (unsigned char)*text;
-		if (ch >= 32 && ch <= 126) w += (small ? kHudSmallGlyphs : kHudBigGlyphs)[ch - 32].advance;
+		const uint8_t* data;
+		const HudGlyph* g = small ? (ch >= 32 && ch <= 126 ? &kHudSmallGlyphs[ch - 32] : 0) : HudBigGlyph(ch, &data);
+		if (g) w += g->advance;
 	}
 	return w;
 }
@@ -752,6 +791,89 @@ static DWORD HudTextShadow(DWORD x, DWORD y, const char* text, DWORD color, bool
 #include "hud_color.h"
 static DWORD g_hudFetch1, g_hudFetch3;   // the frame being drawn on, set by OverlayDraw
 static DWORD HudColor(DWORD rgb, bool wide) { return HudPackColor(rgb, wide, g_hudFetch1, g_hudFetch3); }
+
+// Solid panel under the info line and the messages (HB, 2026-11-21: text not crisp).
+// It replaces the one-pixel-in-two shade, which the console's scaler turned into a blur.
+static const DWORD HUD_PANEL_RGB = 0x0E1318;
+// Text on a known colour (a panel, a pressed key): all 16 levels of the font are used,
+// blended with that colour, where HudText keeps a pixel only above half. onlyRow < 0:
+// every row, else only that row of the glyphs.
+static DWORD HudTextOn(DWORD x, DWORD y, const char* text, DWORD fgRgb, DWORD bgRgb, bool small, int onlyRow = -1) {
+	DWORD pal[16];
+	for (DWORD a = 1; a < 16; a++) pal[a] = HudColor(HudMixRgb(fgRgb, bgRgb, a), g_hudWide);
+	const HudGlyph* glyphs = small ? kHudSmallGlyphs : kHudBigGlyphs;
+	const uint8_t* data = small ? kHudSmallData : kHudBigData;
+	const DWORD h = small ? HUD_SMALL_HEIGHT : HUD_BIG_HEIGHT;
+	for (; *text; text++) {
+		const unsigned char ch = (unsigned char)*text;
+		if (ch < 32 || ch > 126) continue;
+		const HudGlyph& g = glyphs[ch - 32];
+		for (DWORD j = onlyRow < 0 ? 0 : (DWORD)onlyRow; j < h && (onlyRow < 0 || j == (DWORD)onlyRow); j++)
+			for (DWORD i = 0; i < g.w; i++) {
+				const uint8_t a = data[g.offset + j * g.w + i];
+				if (a) HudPixel(x + i, y + j, pal[a > 15 ? 15 : a]);
+			}
+		x += g.advance;
+	}
+	return x;
+}
+
+// Panel with its text, row by row, each pixel written ONCE with its final colour (panel,
+// or text blended on it): in draw_mode 2 every pixel is a GPU packet, and 7 info lines in
+// a column overflowed the list when the text was written over the panel (2026-11-21).
+// Same rounded corners as HudKeyShape (skew 0, filled). count lines, HUD_ST_LINE_STEP
+// apart, the first one at ty.
+static void HudPanelLines(DWORD x, DWORD y, DWORD w, DWORD h, DWORD tx, DWORD ty, const char* const* lines, int count, DWORD fgRgb) {
+	static const DWORD kInset[5] = { 5, 3, 2, 1, 1 };
+	static uint8_t rowA[1920];   // text alpha of the row being drawn; render thread only
+	DWORD pal[16];
+	pal[0] = HudColor(HUD_PANEL_RGB, g_hudWide);
+	for (DWORD a = 1; a < 16; a++) pal[a] = HudColor(HudMixRgb(fgRgb, HUD_PANEL_RGB, a), g_hudWide);
+	for (DWORD j = 0; j < h; j++) {
+		const DWORD inset = j < 5 ? kInset[j] : (j >= h - 5 ? kInset[h - 1 - j] : 0);
+		const DWORD left = x + inset;
+		DWORD right = x + w - 1 - inset;
+		if (right >= sizeof(rowA)) right = sizeof(rowA) - 1;
+		if (right < left) continue;
+		memset(rowA + left, 0, right - left + 1);
+		for (int k = 0; k < count; k++) {
+			const DWORD top = ty + k * HUD_ST_LINE_STEP;
+			if (y + j < top || y + j >= top + HUD_BIG_HEIGHT) continue;
+			const DWORD gj = y + j - top;
+			DWORD cx = tx;
+			for (const char* t = lines[k]; *t; t++) {
+				const uint8_t* data;
+				const HudGlyph* gp = HudBigGlyph((unsigned char)*t, &data);   // letters and icons
+				if (!gp) continue;
+				const HudGlyph& g = *gp;
+				for (DWORD i = 0; i < g.w; i++) {
+					const uint8_t a = data[g.offset + gj * g.w + i];
+					if (a && cx + i >= left && cx + i <= right) rowA[cx + i] = a > 15 ? 15 : a;
+				}
+				cx += g.advance;
+			}
+		}
+		for (DWORD i = left; i <= right; i++) HudPixel(i, y + j, pal[rowA[i]]);
+	}
+}
+static void HudPanelText(DWORD x, DWORD y, DWORD w, DWORD h, DWORD tx, DWORD ty, const char* text, DWORD fgRgb) {
+	HudPanelLines(x, y, w, h, tx, ty, &text, 1, fgRgb);
+}
+
+static void HudDrawStats() {
+	const int set = g_hudStatSet, n = g_hudStatCount[set];
+	if (n <= 0) return;
+	const char* lines[HUD_ST_MAX];
+	int widths[HUD_ST_MAX];
+	for (int k = 0; k < n; k++) {
+		lines[k] = g_hudStatLines[set][k];
+		widths[k] = (int)HudTextWidth(lines[k], false);
+	}
+	HudStatsBox boxes[HUD_ST_MAX];
+	const int count = HudStatsPlaceAll(g_hudStatsCorner, n > 1, widths, n, (int)g_hudW, (int)g_hudH, boxes);
+	for (int k = 0; k < count; k++)
+		HudPanelLines(boxes[k].x, boxes[k].y, boxes[k].w, boxes[k].h, boxes[k].textX, boxes[k].textY, &lines[k], 1, 0x7BE36A);
+}
 
 // The polling thread fills the unused set and flips g_hudCapSet, so the render
 // thread never reads a list being rewritten.
@@ -860,6 +982,16 @@ static void OverlayDraw(DWORD front, DWORD fetch0, DWORD fetch1, DWORD fetch3, D
 	g_hudOff = HudColor(g_hudColorOff, wide);
 	g_hudShade = HudColor(0x05090C, wide);
 	g_hudTag = HudColor(0xB8C6D0, wide);
+	// Top of the screen first (HB, 2026-11-21: info line still flickers in draw_mode 2):
+	// the TV scans from the top, and in draw_mode 2 the GPU writes in this order, so the
+	// info line and the message are back right after the game's copy, before the input.
+	if (g_hudShowStats) HudDrawStats();
+	if (GetTickCount() < g_hudToastUntil) {
+		const char* text = g_hudToast[g_hudToastSet];
+		const DWORD w = HudTextWidth(text, false) + 32, tx = w < g_hudW ? (g_hudW - w) / 2 : 0, ty = 48;
+		HudPanelText(tx, ty, w, 38, tx + 16, ty + 10, text, g_hudColorOff);
+		HudKeyShape(tx, ty, w, 38, 0, false, g_hudOn);
+	}
 	if (g_hudShowKeys && g_hudInputShown) {
 		const DWORD ox = HudAx(g_hudKeysX), oy = HudAy(g_hudBlockY);
 		const int set = g_hudCapSet;
@@ -872,7 +1004,8 @@ static void OverlayDraw(DWORD front, DWORD fetch0, DWORD fetch1, DWORD fetch3, D
 				continue;
 			}
 			HudKeyShape(x, y, cap.w, 30, 5, down, down ? g_hudOn : g_hudOff);
-			HudTextShadow(x + 8, y + 6, cap.label, down ? g_hudShade : g_hudOff, false);
+			if (down) HudTextOn(x + 8, y + 6, cap.label, 0x05090C, g_hudColorOn, false);
+			else HudTextShadow(x + 8, y + 6, cap.label, g_hudOff, false);
 			HudActionIcon(x + cap.w - 17, y + 8, cap.action, wide);
 		}
 		// Mouse: left, right, wheel, body, side buttons (HID bits 0, 1, 2, 3, 4).
@@ -889,19 +1022,6 @@ static void OverlayDraw(DWORD front, DWORD fetch0, DWORD fetch1, DWORD fetch3, D
 	if (g_hudShowPad && !g_hudShowKeys && g_hudInputShown)
 		HudDrawPad(HudAx(g_hudKeysX), HudAy(g_hudKeysY + HUD_PAD_H > 712 ? 712 - HUD_PAD_H : g_hudKeysY));
 
-	if (g_hudShowStats) {
-		const DWORD w = HudTextWidth(g_hudStats, false);
-		HudTextShadow(w + 20 < g_hudW ? g_hudW - 12 - w : 8, 8, g_hudStats, HudColor(0x7BE36A, wide), false);
-	}
-	if (GetTickCount() < g_hudToastUntil) {
-		const char* text = g_hudToast[g_hudToastSet];
-		const DWORD w = HudTextWidth(text, false) + 32, tx = w < g_hudW ? (g_hudW - w) / 2 : 0, ty = 48;
-		for (DWORD j = 2; j < 36; j++)
-			for (DWORD i = 2 + (j & 1); i < w - 2; i += 2) HudBlend(tx + i, ty + j, g_hudShade, 15);
-		HudKeyShape(tx, ty, w, 38, 0, false, g_hudOn);
-		HudText(tx + 16, ty + 10, text, g_hudOff, false);
-	}
-
 	// HB (2026-11-09): no aim panel on the picture, F12 and the tuning keys stay Xbox notifications.
 	__sync();
 }
@@ -914,7 +1034,7 @@ static void OverlayDraw(DWORD front, DWORD fetch0, DWORD fetch1, DWORD fetch3, D
 // confirmed (the front from 2 or 3 swaps ago is the current one) and the previous
 // front has the same fetch constant (size, pitch, format): a front the game just
 // freed (menu, resolution change) breaks the pattern and nothing is drawn.
-static volatile DWORD g_hudDrawMode = 0;
+static volatile DWORD g_hudDrawMode = 2;
 static DWORD g_prevFront[3] = { 0, 0, 0 };   // [0] = previous swap, [1] = 2 swaps ago, [2] = 3
 static DWORD g_prevFetch0 = 0, g_prevFetch1 = 0;
 
@@ -948,6 +1068,59 @@ static bool FrontIsSettled(DWORD front, DWORD width, DWORD height) {
 	return s_sameSize > 120 && s_seen[slot] > 30;
 }
 
+// draw_mode 2, after the real VdSwap: true when the ring holds the kernel's usual 64 dwords
+// and the front buffer has a known physical address; HudPixel then fills the next list.
+static bool HudGpuBegin(void* buffer, DWORD front) {
+	const DWORD rb = (DWORD)(uintptr_t)buffer;
+	const volatile DWORD* cmd = g_gpuCmd;
+	const DWORD frontPhys = HudGpuPhys(front);
+	g_gpuLastFront = front;
+	if (!cmd) return false;   // memory not allocated (yet): the CPU draws, nothing to count
+	if ((rb & 3) || rb < 0xA0000000u || !frontPhys) { InterlockedIncrement(&g_gpuMismatch); return false; }
+	bool match = false;
+	__try {
+		g_gpuRing0 = ((volatile DWORD*)rb)[0];
+		g_gpuRing4 = ((volatile DWORD*)rb)[4];
+		match = HudGpuRingMatches((volatile uint32_t*)rb);
+	} __except (EXCEPTION_EXECUTE_HANDLER) {
+		match = false;
+	}
+	if (!match) { InterlockedIncrement(&g_gpuMismatch); return false; }
+	const DWORD slot = g_gpuNext++ % HUD_GPU_LISTS;
+	g_gpuList.cmd = (volatile uint32_t*)(cmd + slot * HUD_GPU_LIST_DWORDS);
+	g_gpuList.count = 0;
+	g_gpuList.capacity = HUD_GPU_LIST_DWORDS;
+	g_gpuList.capped = false;
+	g_gpuListPhys = g_gpuCmdPhys + slot * HUD_GPU_LIST_DWORDS * 4;
+	g_gpuFrontPhys = frontPhys;
+	g_gpuOn = true;
+	return true;
+}
+
+// The list goes to RAM (the GPU does not read our cache), then into the ring.
+static void HudGpuEnd(void* buffer) {
+	g_gpuOn = false;
+	const DWORD n = g_gpuList.count;
+	if (g_gpuList.capped) InterlockedIncrement(&g_gpuCapped);
+	if (!n) return;   // nothing drawn this frame (OverlayDraw refused the format, nothing shown)
+	for (DWORD o = 0; o < n; o += 32) __dcbf(0, (void*)&g_gpuList.cmd[o]);
+	__dcbf(0, (void*)&g_gpuList.cmd[n - 1]);
+	__sync();
+	volatile uint32_t* rb = (volatile uint32_t*)buffer;
+	__try {
+		HudGpuRingPayload(rb, g_gpuListPhys, n);
+		__dcbf(0, (void*)&rb[5]); __dcbf(0, (void*)&rb[7]);
+		__sync();
+		HudGpuRingHeader(rb);
+		__dcbf(0, (void*)&rb[4]);
+		__sync();
+		g_gpuLastDwords = n;
+		InterlockedIncrement(&g_gpuQueued);
+	} __except (EXCEPTION_EXECUTE_HANDLER) {
+		InterlockedIncrement(&g_gpuMismatch);
+	}
+}
+
 static void VdSwapHook(void* buffer, void* fetch, void* a2, void* a3, void* a4,
                        DWORD* front, DWORD* format, DWORD* colorSpace, DWORD* width, DWORD* height) {
 	InterlockedIncrement(&g_swapCount);
@@ -969,7 +1142,10 @@ static void VdSwapHook(void* buffer, void* fetch, void* a2, void* a3, void* a4,
 			const bool rotation = prev && prev != *front && (g_prevFront[1] == *front || g_prevFront[2] == *front);
 			if (rotation && g_prevFetch0 == g_swapFetch[0] && g_prevFetch1 == g_swapFetch[1])
 				OverlayDraw(prev, g_swapFetch[0], g_swapFetch[1], g_swapFetch[3], *width, *height);
-		} else {
+		} else if (g_hudDrawMode == 2 && HudGpuBegin(buffer, *front)) {
+			OverlayDraw(*front, g_swapFetch[0], g_swapFetch[1], g_swapFetch[3], *width, *height);
+			HudGpuEnd(buffer);
+		} else {   // draw_mode 0, and draw_mode 2 when the ring is not as expected
 			OverlayDraw(*front, g_swapFetch[0], g_swapFetch[1], g_swapFetch[3], *width, *height);
 		}
 	}
@@ -982,13 +1158,103 @@ static void VdSwapHook(void* buffer, void* fetch, void* a2, void* a3, void* a4,
 // Polling thread, end of boot (the disk is mounted by then).
 static DWORD HudClamp(DWORD v, DWORD maxValue) { return v > maxValue ? maxValue : v; }
 
+// Network rate for the info panel (HB, 2026-11-21: "a monitoring, not a static line").
+// The system has no byte counter (xam exports checked), so the six socket calls of xam
+// that move data are hooked and add what they moved. Only once the Network item is
+// ticked, and never while a game runs (the 16-byte patch races with a thread inside the
+// function). Not counted: overlapped transfers that complete later (WSAGetOverlappedResult).
+static volatile LONG g_netRx = 0, g_netTx = 0;   // bytes; wraps, read as differences
+static volatile bool g_netHooked = false;
+static Detour g_netDetours[6];
+typedef int (*NetIoFn)(DWORD, SOCKET, const char*, int, int);
+typedef int (*NetIoToFn)(DWORD, SOCKET, const char*, int, int, void*, int);
+typedef int (*NetWsaFn)(DWORD, SOCKET, LPWSABUF, DWORD, LPDWORD, LPDWORD, LPWSAOVERLAPPED, LPWSAOVERLAPPED_COMPLETION_ROUTINE);
+typedef int (*NetWsaSendFn)(DWORD, SOCKET, LPWSABUF, DWORD, LPDWORD, DWORD, LPWSAOVERLAPPED, LPWSAOVERLAPPED_COMPLETION_ROUTINE);
+static int NetRecvHook(DWORD c, SOCKET s, const char* b, int l, int f) {
+	const int r = g_netDetours[0].GetOriginal<NetIoFn>()(c, s, b, l, f);
+	if (r > 0) InterlockedExchangeAdd(&g_netRx, r);
+	return r;
+}
+static int NetSendHook(DWORD c, SOCKET s, const char* b, int l, int f) {
+	const int r = g_netDetours[1].GetOriginal<NetIoFn>()(c, s, b, l, f);
+	if (r > 0) InterlockedExchangeAdd(&g_netTx, r);
+	return r;
+}
+static int NetRecvFromHook(DWORD c, SOCKET s, const char* b, int l, int f, void* from, int fromLen) {
+	const int r = g_netDetours[2].GetOriginal<NetIoToFn>()(c, s, b, l, f, from, fromLen);
+	if (r > 0) InterlockedExchangeAdd(&g_netRx, r);
+	return r;
+}
+static int NetSendToHook(DWORD c, SOCKET s, const char* b, int l, int f, void* to, int toLen) {
+	const int r = g_netDetours[3].GetOriginal<NetIoToFn>()(c, s, b, l, f, to, toLen);
+	if (r > 0) InterlockedExchangeAdd(&g_netTx, r);
+	return r;
+}
+// 0 = done now, and *done holds the bytes (an overlapped call that completes later is not counted).
+static int NetWsaRecvHook(DWORD c, SOCKET s, LPWSABUF b, DWORD n, LPDWORD done, LPDWORD flags, LPWSAOVERLAPPED o, LPWSAOVERLAPPED_COMPLETION_ROUTINE cr) {
+	const int r = g_netDetours[4].GetOriginal<NetWsaFn>()(c, s, b, n, done, flags, o, cr);
+	if (r == 0 && done && (int)*done > 0) InterlockedExchangeAdd(&g_netRx, (LONG)*done);
+	return r;
+}
+static int NetWsaSendHook(DWORD c, SOCKET s, LPWSABUF b, DWORD n, LPDWORD done, DWORD flags, LPWSAOVERLAPPED o, LPWSAOVERLAPPED_COMPLETION_ROUTINE cr) {
+	const int r = g_netDetours[5].GetOriginal<NetWsaSendFn>()(c, s, b, n, done, flags, o, cr);
+	if (r == 0 && done && (int)*done > 0) InterlockedExchangeAdd(&g_netTx, (LONG)*done);
+	return r;
+}
+
+// The patch overwrites 4 instructions: a function that returns or jumps away inside them
+// (a thunk) would have the code after it overwritten, so it is left alone.
+static bool NetPatchable(const DWORD* code) {
+	for (int i = 0; i < 4; i++) {
+		const DWORD op = code[i];
+		if (op == 0x4E800020 || op == 0x4E800420) return false;          // blr, bctr
+		if ((op >> 26) == 18 && !(op & 1)) return false;                  // b / ba (not bl)
+	}
+	return true;
+}
+
+static void InstallNetHooks() {
+	if (g_netHooked) return;
+	g_netHooked = true;   // once per boot, whatever happens below
+	HANDLE xam = GetModuleHandleA("xam.xex");
+	// xam exports (xkelib xamext .def): recv 18, send 22, recvfrom 20, sendto 24, WSARecv 19, WSASend 23.
+	static const struct { DWORD ordinal; void* hook; const char* name; } kHooks[6] = {
+		{ 18, (void*)NetRecvHook, "recv" }, { 22, (void*)NetSendHook, "send" },
+		{ 20, (void*)NetRecvFromHook, "recvfrom" }, { 24, (void*)NetSendToHook, "sendto" },
+		{ 19, (void*)NetWsaRecvHook, "WSARecv" }, { 23, (void*)NetWsaSendHook, "WSASend" },
+	};
+	int on = 0;
+	for (int i = 0; i < 6; i++) {
+		void* fn = nullptr;
+		if (!xam || XexGetProcedureAddress(xam, kHooks[i].ordinal, &fn) != 0 || !fn || !MmIsAddressValid(fn)) {
+			FileLog("Network rate: %s not found", kHooks[i].name);
+			continue;
+		}
+		const DWORD* code = (const DWORD*)fn;
+		const bool ok = NetPatchable(code);
+		FileLog("Network rate: %s at %08x %08x %08x %08x %08x%s", kHooks[i].name, (unsigned int)(uintptr_t)fn,
+			code[0], code[1], code[2], code[3], ok ? "" : " - short function, not hooked");
+		if (!ok) continue;
+		g_netDetours[i] = Detour(fn, kHooks[i].hook);
+		g_netDetours[i].Install();
+		on++;
+	}
+	FileLog("Network rate: %d of 6 socket calls counted", on);
+}
+
 // The limits keep every pixel inside 1280x720, whatever the file says.
 static void LoadOverlayLook() {
 	char path[128];
 	StudioPath(path, sizeof(path), "overlay_settings.txt");
 	std::ifstream in(path, std::ios::binary);
 	std::string line;
-	g_hudDrawMode = 0;   // test key: removing the line goes back to mode 0
+	// Default 2 (2026-12-01, HB): the GPU draws right after the game's copy, no flicker. It was
+	// only a line of HB's own file, so a fresh install (no line) flickered again in 30 FPS
+	// games. Mode 2 falls back to the CPU by itself when the ring is not as expected.
+	g_hudDrawMode = 2;
+	unsigned statsItems = HUD_ST_DEFAULT;   // a missing line = the old info line
+	bool statsVertical = false;
+	int statsCorner = HUD_CORNER_TR;
 	while (in.is_open() && std::getline(in, line)) {
 		char name[16];
 		unsigned int v = 0;
@@ -1005,9 +1271,37 @@ static void LoadOverlayLook() {
 		else if (!strcmp(name, "show_info")) g_hudShowInfo = v != 0;
 		else if (!strcmp(name, "show_pad")) g_hudShowPad = v != 0;
 		else if (!strcmp(name, "show_stats")) g_hudShowStats = v != 0;
-		else if (!strcmp(name, "draw_mode")) g_hudDrawMode = v == 1 ? 1 : 0;
+		else if (!strcmp(name, "draw_mode")) g_hudDrawMode = v <= 2 ? v : 0;
+		else if (!strcmp(name, "stats_items")) statsItems = v & HUD_ST_ALL;
+		else if (!strcmp(name, "stats_vertical")) statsVertical = v != 0;
+		else if (!strcmp(name, "stats_corner")) statsCorner = v <= 3 ? (int)v : HUD_CORNER_TR;
 		else if (!strcmp(name, "info_secs")) g_hudInfoSecs = (v == 2 || v == 8) ? v : 4;
 		else if (!strcmp(name, "hotkey")) g_hudHotkey = (v & 0xFF) >= 0xE0 && (v & 0xFF) <= 0xE7 ? v & 0xFF : 0xE3;
+	}
+	g_hudStatsItems = statsItems;
+	g_hudStatsVertical = statsVertical;
+	g_hudStatsCorner = statsCorner;
+	// Never inside a game: at boot, or from Aurora / the dashboard when the item is ticked there.
+	// 2026-11-22: with these hooks an xbdm screenshot (NetISO Manager's capture) froze the game
+	// in draw_mode 0 and 2 alike, and only 1460 bytes of the frame came out; without them it
+	// works. Cause not found yet, so the rate needs the test file net_rate_test.txt; without
+	// it the Network item shows the link only.
+	StudioPath(path, sizeof(path), "net_rate_test.txt");
+	if ((statsItems & HUD_ST_NET) && GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES &&
+		!IsGameTitle(XamGetCurrentTitleId())) InstallNetHooks();
+	if (g_hudDrawMode == 2 && !g_gpuCmd) {   // once; kept until the next boot
+		const DWORD bytes = HUD_GPU_LISTS * HUD_GPU_LIST_DWORDS * 4;
+		void* mem = XPhysicalAlloc(bytes, (ULONG_PTR)~(ULONG_PTR)0, 0, PAGE_READWRITE);
+		const DWORD phys = mem ? HudGpuPhys((DWORD)(uintptr_t)mem) : 0;
+		if (phys) {
+			g_gpuCmdPhys = phys;
+			MemoryBarrier();
+			g_gpuCmd = (volatile DWORD*)mem;
+		} else if (mem) {
+			XPhysicalFree(mem);
+		}
+		FileLog("Overlay draw_mode 2: %u KB at %08x (phys %08x)%s", (unsigned int)(bytes / 1024),
+			(unsigned int)(uintptr_t)mem, (unsigned int)phys, phys ? "" : " - not usable, CPU drawing kept");
 	}
 	StudioPath(path, sizeof(path), "disable_temps.txt");
 	g_hudNoTemps = GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES;
@@ -1156,6 +1450,30 @@ static void LogOverlayProbe(uint32_t title) {
 		(unsigned int)g_swapFetch[3], (unsigned int)g_swapFetch[4], (unsigned int)g_swapFetch[5]);
 }
 
+// players_merged.txt: read at boot and when the Studio closes (its Players block).
+static void LoadPlayersMode() {
+	char path[128];
+	StudioPath(path, sizeof(path), "players_merged.txt");
+	std::ifstream in(path, std::ios::binary);
+	g_playersSeparate = !in.is_open();
+	if (in.is_open()) in.close();
+	FileLog("Players mode: %hs", g_playersSeparate ? "separate, keyboard / mouse = player 1 (default)" : "merged (players_merged.txt)");
+}
+
+// draw_mode 2 test log, every 10 s while it draws or is refused.
+static void LogOverlayGpu() {
+	static DWORD s_last = 0;
+	const DWORD now = GetTickCount();
+	if (g_hudDrawMode != 2 || (now - s_last) < 10000) return;
+	s_last = now;
+	const LONG queued = InterlockedExchange(&g_gpuQueued, 0), mismatch = InterlockedExchange(&g_gpuMismatch, 0);
+	const LONG capped = InterlockedExchange(&g_gpuCapped, 0);
+	if (!queued && !mismatch && !capped) return;
+	FileLog("Overlay GPU: %ld frames by the GPU, %ld by the CPU (ring %08x %08x), %ld lists full; front %08x, %u dwords",
+		queued, mismatch, (unsigned int)g_gpuRing0, (unsigned int)g_gpuRing4, capped,
+		(unsigned int)g_gpuLastFront, (unsigned int)g_gpuLastDwords);
+}
+
 static void LoadFreezeTestSettings() {
 	char path[128];
 	StudioPath(path, sizeof(path), "disable_defer_report_free.txt");
@@ -1193,13 +1511,7 @@ static void LoadFreezeTestSettings() {
 		std::ifstream in(path, std::ios::binary);
 		if (in.is_open()) { in.close(); g_inputTrace = true; FileLog("enable_input_trace.txt found - input trace ON"); }
 	}
-	StudioPath(path, sizeof(path), "players_merged.txt");
-	{
-		std::ifstream in(path, std::ios::binary);
-		g_playersSeparate = !in.is_open();
-		if (in.is_open()) in.close();
-		FileLog("Players mode: %hs", g_playersSeparate ? "separate, keyboard / mouse = player 1 (default)" : "merged (players_merged.txt)");
-	}
+	LoadPlayersMode();
 	StudioPath(path, sizeof(path), "disable_generic_hid.txt");
 	{
 		std::ifstream in(path, std::ios::binary);
@@ -1814,6 +2126,7 @@ struct Controller {
 	HidControllerExtension* controllerDriver;
 	ButtonsReport currentState;
 	MacroPlay macroPlay[MAX_MACROS];   // game thread only (XInputdReadStateHook)
+	const HidButtonMacro* macroList;   // list macroPlay belongs to (per game, 2026-11-28); game thread only
 	bool padListed;                    // USB pad written to known_devices.txt (polling thread)
 	uint8_t userIndex;
 	uint32_t deviceContext;
@@ -2137,7 +2450,10 @@ volatile int32_t  g_liveDz   = -1;         // -1 = pas de surcharge
 volatile int32_t  g_liveAdz  = -1;         // -1 = pas de surcharge
 volatile int32_t  g_liveAdzY = -1;         // -1 = pas de surcharge
 volatile int32_t  g_liveSm   = -1;         // -1 = pas de surcharge
-volatile uint32_t g_liveTitle = 0;         // jeu concerne (0 = aucune surcharge active)
+volatile uint32_t g_liveTitle = 0;
+// GIMX values tuned in game (1.4.2): the same F keys, when the game's mouse method is GIMX.
+volatile bool  g_liveGimxOn = false;
+volatile float g_liveGimxDz = 0.0f, g_liveGimxMultX = 1.0f, g_liveGimxMultY = 1.0f, g_liveGimxExp = 1.0f, g_liveGimxFilter = 0.0f;         // jeu concerne (0 = aucune surcharge active)
 
 // --- On/off switch: Win + Shift + X (2026-10-08, HB) ------------------------
 // Pauses X360Remap WITHOUT unplugging anything: keyboard and mouse stop
@@ -2176,6 +2492,23 @@ volatile DWORD    g_padIntoKbmTick = 0;
 // Set in XInputdReadStateHook, sent by the polling thread (XAM call).
 volatile LONG     g_guideRequest = 0;
 volatile bool     g_pollRealRead = false;   // ReadRealControllerState is reading (polling thread)
+
+// Original Xbox 360 controllers (2026-11-28, xbox_pad.h). Slot = XAM user index
+// (player 1..4). The hook learns which device context is which slot from the
+// polling thread's own XInputGetState(slot) reads (research R1,
+// docs/superpowers/notes/2026-11-28-controllers-research.md).
+XPadSlotState g_xpadState[4];                 // game thread only (XInputdReadStateHook)
+volatile uint32_t g_xpadCells[4];             // raw held cells, for input_state.json "xBtn"
+volatile DWORD g_xpadSeen[4];                 // last read tick per slot, 0 = never
+HidDeviceMapping* volatile g_xpadMap[4];      // device 0000:360N, set by the polling thread only
+volatile DWORD g_xpadCtx[4];                  // device context learned for each slot, 0 = unknown
+volatile bool g_xpadAnyLearned = false;       // until then every real read counts as slot 1
+volatile int g_xpadProbeSlot = -1;            // slot the polling thread is reading (XPadProbeSlots)
+volatile DWORD g_xpadPollThread = 0;          // the polling thread: only its reads are probes (g_pollRealRead is global)
+volatile bool g_xpadGuideSeen = false;        // research R2: bit 0x0400 reached the hook
+// Device that took player 1 from an original controller (keyboard / mouse,
+// else a USB pad: HB's player 1 priority, research R3). 0 = none.
+volatile DWORD g_player1TakerCtx = 0;
 const uint8_t     PLAYERS_KEY = 0x47;       // HID usage of Scroll Lock
 
 // Both pads into dst: buttons OR-ed, each trigger the larger, each stick
@@ -2191,6 +2524,13 @@ static void MergeGamepad(XINPUT_GAMEPAD* dst, const XINPUT_GAMEPAD* src) {
 	const uint32_t sr = (uint32_t)((int32_t)src->sThumbRX * src->sThumbRX) + (uint32_t)((int32_t)src->sThumbRY * src->sThumbRY);
 	if (sr > dr) { dst->sThumbRX = src->sThumbRX; dst->sThumbRY = src->sThumbRY; }
 }
+// Mouse buttonMap idx -> HID button bit (1.4.2): 0-2 = left / right / middle, 3-4 = wheel
+// forward / back (FindWheelOverride, no button bit), 5-6 = side buttons (HID buttons 4 and 5),
+// 7+ = further buttons. Before 1.4.2 idx 3/4 were also read as bits 3/4, so pressing a side
+// button fired the wheel's binding.
+static inline int MouseIdxToBit(uint8_t idx) { return idx < 3 ? idx : (idx < 5 ? -1 : idx - 2); }
+static inline uint8_t MouseBitToIdx(uint8_t bit) { return (uint8_t)(bit < 3 ? bit : bit + 2); }
+
 // Etat du polling uniquement (un seul thread) :
 int      g_liveHeldKey = -1, g_liveHeldTicks = 0;
 bool     g_liveDirty = false, g_liveNotifyPending = false;
@@ -2399,6 +2739,8 @@ volatile int32_t  g_learnedNotifyIdx = -1;      // learned camera recognized: no
 volatile int32_t  g_learnedActiveIdx = -1;      // learned camera in use (status file), see MouseHookLearned
 volatile DWORD    g_learnedActiveTick = 0;
 volatile int32_t  g_learnedNotifyPending = 0;
+volatile uint32_t g_learnedSafeYaw = 0;         // pointer lines: yaw address safe to write, see LearnedStabilityPoll
+volatile uint32_t g_learnedSafePitch = 0;       // v4 lines: same for the pitch path
 
 // The running game's executable: base, size, build stamp, PE header.
 static bool GetTitleImage(uint32_t* base, uint32_t* size, uint32_t* stamp, uint8_t** nt) {
@@ -2568,24 +2910,33 @@ static int MouseHookLearned(uint32_t titleId, int32_t dx, int32_t dy, int32_t se
 	// allocated by the game). Null pointer = menus / loading: stick as usual.
 	uint32_t yawA = 0, pitchA = 0;
 	if (!CamResolve(*e, LearnRead32Cb, 0, &yawA, &pitchA)) return 0;
+	// Pointer paths (2026-11-19, Rogue Warrior crash): only through an address
+	// the polling thread has seen unchanged for a while (CamStability), axis by
+	// axis since a v4 line has a path for each.
+	if (e != &g_learnTest) {
+		if (e->levels > 0 && yawA != g_learnedSafeYaw) yawA = 0;
+		if (e->pitchMode ? (e->pitchLevels > 0 && pitchA != g_learnedSafePitch) : yawA == 0) pitchA = 0;
+	}
 	// Safety (2026-10-12, MW2 TU9 crash): never write through an unaligned or
 	// invalid address, and never into something that does not look like an
 	// angle - a wrong learned line must leave the mouse on the stick, not
 	// crash the game.
-	if (!AddrOk(yawA) || (yawA & 3)) return 0;
-	const bool hasPitch = pitchA != 0 && !(pitchA & 3) && AddrOk(pitchA);
-	if (dx == 0 && dy == 0) return hasPitch ? 1 : 2;
+	bool hasYaw = yawA != 0 && !(yawA & 3) && AddrOk(yawA);
+	bool hasPitch = pitchA != 0 && !(pitchA & 3) && AddrOk(pitchA);
+	if (!hasYaw && !hasPitch) return 0;
+	if (dx == 0 && dy == 0) return hasYaw ? (hasPitch ? 1 : 2) : 3;
 	__try {
-		volatile float* yawP = (volatile float*)yawA;
+		volatile float* yawP = hasYaw ? (volatile float*)yawA : 0;
 		volatile float* pitchP = hasPitch ? (volatile float*)pitchA : 0;
-		float y = *yawP, p = pitchP ? *pitchP : 0.0f;
+		float y = yawP ? *yawP : 0.0f, p = pitchP ? *pitchP : 0.0f;
 		// Not a plausible angle (NaN, infinity, or huge): not our camera.
-		if (!(y > -100000.0f && y < 100000.0f)) return 0;
+		if (yawP && !(y > -100000.0f && y < 100000.0f)) yawP = 0;
 		if (pitchP && !(p > -100000.0f && p < 100000.0f)) pitchP = 0;
-		CamApplyMouse(&y, pitchP ? &p : 0, dx, dy, sensitivity, invertY, *e);
-		*yawP = y;
+		if (!yawP && !pitchP) return 0;
+		CamApplyMouse(yawP ? &y : 0, pitchP ? &p : 0, dx, dy, sensitivity, invertY, *e);
+		if (yawP) *yawP = y;
 		if (pitchP) *pitchP = p;
-		return pitchP ? 1 : 2;
+		return yawP ? (pitchP ? 1 : 2) : 3;   // 3 = vertical only: the horizontal stays on the stick
 	}
 	__except (EXCEPTION_EXECUTE_HANDLER) {
 		return 0;
@@ -2684,6 +3035,7 @@ const size_t LEARN_MAX_RANGES     = 512;
 // Allocated for the search only (see CameraLearnRun), never kept in memory.
 static CamCandidate* g_learnCand = 0;
 static float*        g_learnNow = 0;
+static float*        g_learnPushed = 0;      // keep test: values at the end of the push
 static size_t        LEARN_MAX_CANDIDATES = 0;
 static float*        g_learnBefore = 0;      // block buffer
 static uint32_t      g_learnBlockBytes = 0;
@@ -2741,12 +3093,13 @@ static void LearnLogStart(uint32_t title) {
 }
 
 static bool LearnIsOwnMemory(uint32_t a, uint32_t bytes) {
-	struct { uint32_t p; uint32_t n; } own[3] = {
+	struct { uint32_t p; uint32_t n; } own[4] = {
 		{ (uint32_t)g_learnBefore, g_learnBlockBytes },
 		{ (uint32_t)g_learnCand, (uint32_t)(LEARN_MAX_CANDIDATES * sizeof(CamCandidate)) },
 		{ (uint32_t)g_learnNow, (uint32_t)(LEARN_MAX_CANDIDATES * sizeof(float)) },
+		{ (uint32_t)g_learnPushed, (uint32_t)(LEARN_MAX_CANDIDATES * sizeof(float)) },
 	};
-	for (int i = 0; i < 3; i++)
+	for (int i = 0; i < 4; i++)
 		if (own[i].p && a < own[i].p + own[i].n && own[i].p < a + bytes) return true;
 	return false;
 }
@@ -2781,6 +3134,25 @@ static bool LearnVerifyRound(CamCandidate* c, size_t* n, int32_t rx, int32_t ry,
 	if (!LearnHoldAndFilter(c, n, -rx, -ry, -1, lim)) return false;
 	if (!LearnHoldAndFilter(c, n, 0, 0, 0, lim)) return false;
 	LearnStick(0, 0);
+	return true;
+}
+
+// Keep test (see CamFilterKeeps): one push each way, each followed by a long
+// rest. A value the game brings back by itself (Rogue Warrior: a bone of the
+// player's body) is dropped, the camera keeps its new angle.
+static bool LearnKeepRound(CamCandidate* c, size_t* n, int32_t rx, int32_t ry, const CamLearnLimits& lim) {
+	for (int dir = 1; dir >= -1 && *n > 0; dir -= 2) {
+		LearnStick(0, 0);
+		if (!LearnWait(300)) return false;
+		LearnRebase(c, *n);
+		LearnStick(dir * rx, dir * ry);
+		if (!LearnWait(CAM_KEEP_PUSH_MS)) { LearnStick(0, 0); return false; }
+		LearnReadCandidates(c, *n, g_learnPushed);
+		LearnStick(0, 0);
+		if (!LearnWait(CAM_KEEP_REST_MS)) return false;
+		LearnReadCandidates(c, *n, g_learnNow);
+		*n = CamFilterKeeps(c, *n, g_learnPushed, g_learnNow, dir, lim);
+	}
 	return true;
 }
 
@@ -2923,6 +3295,12 @@ static size_t LearnSearchAxis(bool vertical, const CamLearnLimits& lim, bool* ab
 		LearnNotifyInt3(vertical ? STR_LEARN_STATS_V_FMT : STR_LEARN_STATS_H_FMT,
 			(int)g_learnStatScan, (int)g_learnStatChecked, (int)n);   // live counters
 	}
+	if (n > 0) {
+		const size_t before = n;
+		if (!LearnKeepRound(g_learnCand, &n, rx, ry, lim)) { *aborted = true; return 0; }
+		LearnLog("%hs: %u candidate(s) kept their position after a rest, %u went back by themselves", axis,
+			(unsigned int)n, (unsigned int)(before - n));
+	}
 	if (n == 0) return 0;
 	// Lessons from the PC tool (2026-10-08, see camera_learn.h): drop the
 	// duplicate views of the same memory, then test the RAREST movements
@@ -2947,7 +3325,8 @@ static size_t LearnSearchAxis(bool vertical, const CamLearnLimits& lim, bool* ab
 }
 
 // Pitch next to the yaw first (most engines keep them side by side).
-static uint32_t LearnFindPitchNear(uint32_t yawAddr, int8_t* signY, const CamLearnLimits& lim, bool* aborted) {
+// *range gets the values seen (minSeen / maxSeen) for the unit guess.
+static uint32_t LearnFindPitchNear(uint32_t yawAddr, int8_t* signY, CamCandidate* range, const CamLearnLimits& lim, bool* aborted) {
 	*aborted = false;
 	static const int offs[8] = { -4, 4, -8, 8, -12, 12, -16, 16 };
 	CamCandidate c[8];
@@ -2970,10 +3349,13 @@ static uint32_t LearnFindPitchNear(uint32_t yawAddr, int8_t* signY, const CamLea
 	if (!LearnHoldAndFilter(c, &n, 0, 0, 0, lim)) { *aborted = true; return 0; }
 	for (int r = 0; r < 2 && n > 0; r++)
 		if (!LearnVerifyRound(c, &n, 0, LEARN_STICK, lim)) { *aborted = true; return 0; }
+	if (n > 0 && !LearnKeepRound(c, &n, 0, LEARN_STICK, lim)) { *aborted = true; return 0; }
 	LearnStick(0, 0);
 	if (n == 0) return 0;
 	CamRank(c, n);
 	*signY = c[0].sign;
+	range->minSeen = c[0].minSeen;
+	range->maxSeen = c[0].maxSeen;
 	return c[0].addr;
 }
 
@@ -3040,12 +3422,219 @@ static int LearnAsk(NotifyStrId fallback, NotifyStrId instruction, NotifyStrId q
 	return g_learnAnswer;
 }
 
+// --- Screen check on the console (2026-11-20, HB: "why must I always confirm?") ---
+// The learning thread reads the picture the game showed last (the front of the
+// previous swap, whose resolve is over: see g_prevFront), 160 x 90 points in
+// grey, like the Camera Finder on PC. Same formats as the overlay. false = the
+// picture cannot be read (no VdSwap hook, other format): the player is asked.
+const int LEARN_SHOT_W = 160, LEARN_SHOT_H = 90;
+static uint8_t g_learnShot[4][LEARN_SHOT_W * LEARN_SHOT_H];
+
+static bool LearnGrabFrame(uint8_t* grey) {
+	// Rogue Warrior log 2026-11-20: reading the previous front gave noise up to 43
+	// between two still pictures - with two buffers it is the one being drawn.
+	// The picture on screen (current front) is read just after a swap instead.
+	const LONG c0 = g_swapCount;
+	for (int i = 0; i < 50 && g_swapCount == c0; i++) Sleep(2);
+	Sleep(4);
+	const DWORD front = g_swapFront;
+	const DWORD f0 = g_swapFetch[0], f1 = g_swapFetch[1], w = g_swapWidth, h = g_swapHeight;
+	const DWORD format = f1 & 0x3F;
+	const bool wide = format == 7 || format == 54;
+	if (!g_overlayProbe || !front || w < 640 || w > 1920 || h < 360 || h > 1080) return false;
+	if (!wide && format != 6 && format != 50) return false;
+	const DWORD pitch = ((f0 >> 22) & 0x1FF) * 32;
+	if (pitch < w) return false;
+	const bool tiled = (f0 >> 31) != 0;
+	__try {
+		if (!MmIsAddressValid((PVOID)front)) return false;
+		for (int y = 0; y < LEARN_SHOT_H; y++) {
+			const DWORD py = (DWORD)y * h / LEARN_SHOT_H + h / (2 * LEARN_SHOT_H);
+			for (int x = 0; x < LEARN_SHOT_W; x++) {
+				const DWORD px = (DWORD)x * w / LEARN_SHOT_W + w / (2 * LEARN_SHOT_W);
+				volatile DWORD* p = (volatile DWORD*)front + (tiled ? TiledOffset32(px, py, pitch) : py * pitch + px);
+				__dcbf(0, (void*)p);   // the GPU wrote it: no stale cache line
+				const DWORD v = *p;
+				grey[y * LEARN_SHOT_W + x] = (uint8_t)(wide
+					? (((v & 0x3FF) + ((v >> 10) & 0x3FF) + ((v >> 20) & 0x3FF)) / 12)
+					: ((((v >> 24) & 0xFF) + ((v >> 16) & 0xFF) + ((v >> 8) & 0xFF) + (v & 0xFF)) / 4));
+			}
+		}
+		return true;
+	}
+	__except (EXCEPTION_EXECUTE_HANDLER) {
+		return false;
+	}
+}
+
+// Writes delta into addr, compares the pictures, writes it back.
+// 1 = the view turned, 0 = no, -1 = cannot tell (or no picture).
+// excess / backExcess (optional): turned - noise and back - noise, for CamScreenStandout;
+// left at -1 when there was no picture.
+static int LearnScreenConfirm(uint32_t addr, float delta, float* excess = NULL, float* backExcess = NULL) {
+	if (excess) *excess = -1.0f;
+	if (backExcess) *backExcess = 0.0f;
+	const size_t n = (size_t)(LEARN_SHOT_W * LEARN_SHOT_H);
+	if (!LearnGrabFrame(g_learnShot[0])) return -1;
+	if (!LearnWait(150) || !LearnGrabFrame(g_learnShot[1])) return -1;
+	float v;
+	if (!LearnReadFloat(addr, &v)) return 0;
+	if (!LearnWriteFloat(addr, v + delta)) return 0;
+	// Held for 200 ms, rewritten every 5 ms, as direct aim writes it every frame. Metro 2033 log
+	// (2026-11-22): written once, the real yaw / pitch moved the picture only 1.0-1.6 grey
+	// levels above the noise - the game puts its own value back on the next frames.
+	bool waited = true;
+	for (DWORD t0 = GetTickCount(); waited && GetTickCount() - t0 < 200; ) {
+		LearnWriteFloat(addr, v + delta);
+		Sleep(5);
+		waited = !g_learnAbort && g_lastTitleId == g_learnTitle;
+	}
+	LearnWriteFloat(addr, v + delta);
+	const bool got = waited && LearnGrabFrame(g_learnShot[2]);
+	LearnWriteFloat(addr, v);   // turn back: the value before the check (it was held at v + delta)
+	if (!got || !LearnWait(250) || !LearnGrabFrame(g_learnShot[3])) return -1;
+	const float noise = CamGreyDiff(g_learnShot[0], g_learnShot[1], n);
+	const float turned = CamGreyDiff(g_learnShot[0], g_learnShot[2], n);
+	const float back = CamGreyDiff(g_learnShot[0], g_learnShot[3], n);
+	LearnLog("  screen check %08x: turned %d, back %d, noise %d (x10)", (unsigned int)addr,
+		(int)(turned * 10.0f), (int)(back * 10.0f), (int)(noise * 10.0f));
+	if (excess) *excess = turned - noise;
+	if (backExcess) *backExcess = back - noise;
+	return CamScreenVerdict(noise, turned, back);
+}
+
+// Picks this axis' camera among the ranked candidates: on the screen first
+// (values the game keeps, or that others follow, first; 12 at least, 24 at
+// most), then the player for the ones the picture could not decide.
+// test = the line tried while the player moves the mouse (the axis is filled
+// in here). 1 = chosen, 0 = none, -1 = canceled.
+static int LearnConfirmAxis(const CamCandidate* cand, size_t n, bool vertical, const LearnedCamera& test,
+                            CamCandidate* chosen) {
+	static CamCandidate order[24], unsure[4];
+	static float bestEx[24], bestBack[24], bestDelta[24];   // each candidate's clearest picture change
+	size_t no = 0, nu = 0, likely = 0;
+	for (size_t i = 0; i < n; i++) if (cand[i].persistent || cand[i].followers) likely++;
+	const size_t limit = n < 24 ? n : 24;
+	const size_t want = likely > 12 ? likely : 12;
+	for (int pass = 0; pass < 2; pass++)
+		for (size_t i = 0; i < n && no < limit && no < want; i++)
+			if ((pass == 0) == (cand[i].persistent || cand[i].followers)) order[no++] = cand[i];
+	LearnNotify(STR_LEARN_AUTO_CHECK);
+	LearnStick(0, 0);
+	if (!LearnWait(800)) return -1;
+	for (size_t k = 0; k < no; k++) {
+		const CamCandidate& c = order[k];
+		bestEx[k] = -1.0f; bestBack[k] = 0.0f; bestDelta[k] = 0.0f;
+		// Guard and write size: the pitch-only rule is left out on purpose - a radian game's
+		// non-angle value past 1.75 would pass as degrees (review 2026-11-22).
+		const CamUnit unit = CamGuessUnitSeen(c, false, c.firstDelta * (1000.0f / (float)LEARN_WINDOW_MS) * 0.22f, 0);
+		float now0;
+		if (vertical && LearnReadFloat(c.addr, &now0) && !CamPitchInRange(now0, unit)) {
+			LearnLog("  %08x skipped: %d/1000 is no look up / down angle", (unsigned int)c.addr, (int)(now0 * 1000.0f));
+			continue;
+		}
+		float d = unit == CAM_UNIT_RADIANS ? 0.45f : 25.0f;
+		if (vertical) d *= 0.6f;
+		if (c.firstDelta < 0) d = -d;
+		float ex, bx;
+		int r = LearnScreenConfirm(c.addr, d, &ex, &bx);
+		if (ex > bestEx[k]) { bestEx[k] = ex; bestBack[k] = bx; bestDelta[k] = d; }
+		// The pitch may sit at its limit one way (Rogue Warrior log 2026-11-20: 41fb5394
+		// turned 8.4 one way, 0.8 the other): try the other way too.
+		if (r != 1 && vertical) {
+			d = -d;
+			r = LearnScreenConfirm(c.addr, d, &ex, &bx);
+			if (ex > bestEx[k]) { bestEx[k] = ex; bestBack[k] = bx; bestDelta[k] = d; }
+		}
+		if (r == 1) r = LearnScreenConfirm(c.addr, d);    // twice: one noisy picture is not enough
+		if (g_learnAbort || g_lastTitleId != g_learnTitle) return -1;
+		if (r == 1) {
+			*chosen = c;
+			LearnLog("%hs: %08x confirmed on the screen", vertical ? "vertical" : "horizontal", (unsigned int)c.addr);
+			return 1;
+		}
+		if (r < 0 && nu < 4) unsure[nu++] = c;
+	}
+	// None passed the absolute threshold: one that stands out from all the others is measured
+	// again the same way, and taken if it still does (camera_learn.h, CamScreenStandout).
+	const int s = CamScreenStandout(bestEx, bestBack, no);
+	if (s >= 0) {
+		LearnLog("%hs: %08x stands out (%d above the noise, next best %d, x10) - checked again", vertical ? "vertical" : "horizontal",
+			(unsigned int)order[s].addr, (int)(bestEx[s] * 10.0f), (int)(CamSecondBest(bestEx, no, s) * 10.0f));
+		float ex, bx;
+		LearnScreenConfirm(order[s].addr, bestDelta[s], &ex, &bx);
+		if (g_learnAbort || g_lastTitleId != g_learnTitle) return -1;
+		const float next = CamSecondBest(bestEx, no, s);
+		if (ex >= 0.6f && ex >= (next > 0.2f ? next : 0.2f) * 3.0f && bx <= ex * 0.5f) {
+			*chosen = order[s];
+			LearnLog("%hs: %08x confirmed on the screen (stands out)", vertical ? "vertical" : "horizontal", (unsigned int)order[s].addr);
+			return 1;
+		}
+		LearnLog("%hs: %08x did not stand out the second time - the player is asked", vertical ? "vertical" : "horizontal",
+			(unsigned int)order[s].addr);
+	}
+	// The clearest changes go to the player instead of being dropped (Metro 2033 log: "0 to ask").
+	for (int pick = 0; pick < 2 && nu < 4; pick++) {
+		int top = -1;
+		for (size_t k = 0; k < no; k++) {
+			bool listed = false;
+			for (size_t u = 0; u < nu; u++) listed = listed || unsure[u].addr == order[k].addr;
+			if (!listed && bestEx[k] >= 0.5f && (top < 0 || bestEx[k] > bestEx[top])) top = (int)k;
+		}
+		if (top < 0) break;
+		unsure[nu++] = order[top];
+	}
+	LearnLog("%hs: none of %u value(s) turned the view, %u to ask", vertical ? "vertical" : "horizontal",
+		(unsigned int)no, (unsigned int)nu);
+	for (size_t k = 0; k < nu; k++) {
+		LearnedCamera e = test;
+		if (vertical) { e.pitchMode = 1; e.pitchLevels = 0; e.pitchAddr = unsure[k].addr; e.signY = unsure[k].sign; }
+		else { e.levels = 0; e.yawAddr = unsure[k].addr; e.signX = unsure[k].sign; }
+		g_learnTest = e;
+		MemoryBarrier();
+		g_learnAnswer = 0;
+		g_learnTestActive = 1;
+		g_learnState = LEARN_CONFIRM;
+		const int answer = vertical
+			? LearnAsk(STR_LEARN_CONFIRM_V_FMT, STR_LEARN_BOX_TEST_V_FMT, STR_LEARN_BOX_ASK_V, (int)k + 1, (int)nu)
+			: LearnAsk(STR_LEARN_CONFIRM_FMT, STR_LEARN_BOX_TEST_H_FMT, STR_LEARN_BOX_ASK_H, (int)k + 1, (int)nu);
+		g_learnState = LEARN_RUNNING;
+		g_learnTestActive = 0;
+		if (answer == 0) return -1;
+		if (answer == 1) {
+			*chosen = unsure[k];
+			LearnLog("%hs: %08x confirmed by the player", vertical ? "vertical" : "horizontal", (unsigned int)unsure[k].addr);
+			return 1;
+		}
+		LearnLog("%hs: %08x rejected by the player", vertical ? "vertical" : "horizontal", (unsigned int)unsure[k].addr);
+	}
+	return 0;
+}
+
 // Pointer search for a camera found in the heap. Fills e.levels / base /
 // off1 / yawAddr / pitchAddr. false = no pointer found (session only).
+// Pointer paths that keep leading to the camera for 2 s (see CamKeepStablePaths).
+static bool LearnWaitCb(unsigned int ms, void*) { return LearnWait(ms); }
+const size_t LEARN_MAX_PATHS = 32;
+
+static size_t LearnStablePaths(LearnedCamera* p, size_t n, uint32_t yaw, int levels) {
+	if (n == 0) return 0;
+	const size_t before = n;
+	n = CamKeepStablePaths(p, n, yaw, CAM_PATH_ROUNDS, CAM_PATH_EVERY_MS, LearnRead32Cb, LearnWaitCb, 0);
+	LearnLog("pointer: %d level(s), %u of %u path(s) kept leading to the camera for 2 s", levels,
+		(unsigned int)n, (unsigned int)before);
+	return n;
+}
+
 static bool LearnFindPointerPath(uint32_t yaw, uint32_t pitch, LearnedCamera* e) {
 	static CamPointerHit hits[256];
 	static size_t hitTarget[256];
+	static LearnedCamera paths[LEARN_MAX_PATHS];
 	const uint32_t MAX_OFF = 0x4000;
+	const int32_t rel = pitch ? CamViewDistance(yaw, pitch) : 0;   // same object through any window
+	// 0x4000: Rogue Warrior's pitch is 0x101C below its yaw (2026-11-03).
+	const uint32_t pitchRel = (pitch && rel > -0x4000 && rel < 0x4000) ? (uint32_t)rel : 0;
+	size_t np = 0;
 	// Level 1: a fixed word in the executable pointing just before the yaw.
 	size_t nh = 0;
 	for (size_t r = 0; r < g_learnNumImageRanges && nh < 256; r++) {
@@ -3060,15 +3649,22 @@ static bool LearnFindPointerPath(uint32_t yaw, uint32_t pitch, LearnedCamera* e)
 			off += bytes;
 		}
 	}
-	if (nh > 0) {
-		size_t best = 0;
-		for (size_t i = 1; i < nh; i++) if (hits[i].value > hits[best].value) best = i;   // closest object start
-		e->levels = 1; e->base = hits[best].loc; e->off1 = 0;
-		e->yawAddr = yaw - hits[best].value;
-		LearnLog("pointer: 1 level, [%08x] + %x (%u candidate pointer(s))", (unsigned int)e->base,
-			(unsigned int)e->yawAddr, (unsigned int)nh);
-	} else {
-		// Level 2: heap words pointing just before the yaw, then fixed words
+	// Closest object start first (insertion sort: 256 at most).
+	for (size_t i = 1; i < nh; i++) {
+		CamPointerHit v = hits[i]; size_t j = i;
+		while (j > 0 && hits[j - 1].value < v.value) { hits[j] = hits[j - 1]; j--; }
+		hits[j] = v;
+	}
+	for (size_t i = 0; i < nh && np < LEARN_MAX_PATHS; i++) {
+		LearnedCamera& p = paths[np++];
+		p = *e;
+		p.levels = 1; p.base = hits[i].loc; p.off1 = 0;
+		p.yawAddr = yaw - hits[i].value; p.pitchAddr = pitchRel;
+	}
+	np = LearnStablePaths(paths, np, yaw, 1);
+	if (g_learnAbort) return false;
+	if (np == 0) {
+		// Level 2 (no fixed pointer, or none held still): heap words pointing just before the yaw, then fixed words
 		// in the executable pointing just before one of those.
 		static CamPointerHit l1[2048];
 		size_t n1 = 0;
@@ -3111,29 +3707,36 @@ static bool LearnFindPointerPath(uint32_t yaw, uint32_t pitch, LearnedCamera* e)
 			}
 		}
 		if (nh == 0) return false;
-		size_t best = 0;
-		uint32_t bestCost = 0xFFFFFFFF;
+		LearnLog("pointer: %u two-level path(s)", (unsigned int)nh);
+		// Cheapest first (insertion sort on the cost: 256 at most).
+		static uint32_t cost[256];
+		static uint16_t order[256];
 		for (size_t i = 0; i < nh; i++) {
 			const CamPointerHit& lv1 = l1[hitTarget[i]];
-			const uint32_t cost = (lv1.loc - hits[i].value) + (yaw - lv1.value);
-			if (cost < bestCost) { bestCost = cost; best = i; }
+			cost[i] = (lv1.loc - hits[i].value) + (yaw - lv1.value);
+			const uint16_t v = (uint16_t)i; size_t j = i;
+			while (j > 0 && cost[order[j - 1]] > cost[v]) { order[j] = order[j - 1]; j--; }
+			order[j] = v;
 		}
-		const CamPointerHit& lv1 = l1[hitTarget[best]];
-		e->levels = 2; e->base = hits[best].loc;
-		e->off1 = lv1.loc - hits[best].value;
-		e->yawAddr = yaw - lv1.value;
-		LearnLog("pointer: 2 levels, [[%08x] + %x] + %x (%u candidate path(s))", (unsigned int)e->base,
-			(unsigned int)e->off1, (unsigned int)e->yawAddr, (unsigned int)nh);
+		for (size_t k = 0; k < nh && np < LEARN_MAX_PATHS; k++) {
+			const size_t i = order[k];
+			const CamPointerHit& lv1 = l1[hitTarget[i]];
+			LearnedCamera& p = paths[np++];
+			p = *e;
+			p.levels = 2; p.base = hits[i].loc;
+			p.off1 = lv1.loc - hits[i].value;
+			p.yawAddr = yaw - lv1.value; p.pitchAddr = pitchRel;
+		}
+		np = LearnStablePaths(paths, np, yaw, 2);
+		if (g_learnAbort) return false;
 	}
-	const int32_t rel = pitch ? CamViewDistance(yaw, pitch) : 0;   // same object through any window
-	// 0x4000: Rogue Warrior's pitch is 0x101C below its yaw (2026-11-03).
-	e->pitchAddr = (pitch && rel > -0x4000 && rel < 0x4000) ? (uint32_t)rel : 0;
-	// Check: the path leads to the camera right now.
-	uint32_t ry = 0, rp = 0;
-	if (!CamResolve(*e, LearnRead32Cb, 0, &ry, &rp) || ry != yaw) {
-		LearnLog("pointer: check failed (%08x instead of %08x)", (unsigned int)ry, (unsigned int)yaw);
-		return false;
-	}
+	if (np == 0) { LearnLog("pointer: no path kept leading to the camera"); return false; }
+	*e = paths[0];
+	if (e->levels == 1)
+		LearnLog("pointer: 1 level, [%08x] + %x", (unsigned int)e->base, (unsigned int)e->yawAddr);
+	else
+		LearnLog("pointer: 2 levels, [[%08x] + %x] + %x", (unsigned int)e->base, (unsigned int)e->off1,
+			(unsigned int)e->yawAddr);
 	return true;
 }
 
@@ -3215,137 +3818,205 @@ static void CameraLearnRunInner() {
 	}
 
 	bool aborted = false;
-	size_t n = LearnSearchAxis(false, lim, &aborted);
-	if (aborted) { LearnStick(0, 0); LearnLog("canceled"); LearnNotify(STR_LEARN_CANCELED); return; }
-	if (n == 0) {
-		LearnLog("no yaw found - %u ms", (unsigned int)(GetTickCount() - tStart));
-		LearnStick(0, 0);
-		LearnNotifyInt3(STR_LEARN_STATS_H_FMT, (int)g_learnStatScan, (int)g_learnStatChecked, 0);
-		LearnWait(3000);                           // let the counters be read first
-		LearnResult(STR_LEARN_NOT_FOUND);
-		return;
-	}
-	// --- 1. Horizontal: confirmed with the mouse before going any further ---
-	// Only values the game KEEPS when we write them can be driven by the mouse
-	// (Metro log 2026-10-08: 42 candidates, none kept - the player was asked
-	// 8 times with a frozen camera). Persistent ones only; if there are none,
-	// two tries at most, then an honest message.
-	static CamCandidate yawCand[8];
-	size_t tries = 0, persistentCount = 0;
-	for (size_t i = 0; i < n && tries < 8; i++)
-		if (g_learnCand[i].persistent) { yawCand[tries++] = g_learnCand[i]; persistentCount++; }
-	if (tries == 0)
-		for (size_t i = 0; i < n && tries < 2; i++) yawCand[tries++] = g_learnCand[i];
-	LearnLog("horizontal: %u persistent candidate(s), %u to try", (unsigned int)persistentCount, (unsigned int)tries);
-	g_learnInject = 0;
-	LearnStick(0, 0);
-	LearnNotifyInt3(STR_LEARN_STATS_H_FMT, (int)g_learnStatScan, (int)g_learnStatChecked, (int)n);
-	if (!LearnWait(2500)) { LearnLog("canceled"); LearnNotify(STR_LEARN_CANCELED); return; }
-
+	// v5 (2026-11-20, HB): each axis is searched, confirmed and kept on its own,
+	// the vertical even without a horizontal. A line already saved for this
+	// build with one axis: F12 only looks for the other one and adds it. The
+	// view is checked on the screen; the player is only asked when the picture
+	// cannot tell.
 	LearnedCamera e;
 	memset(&e, 0, sizeof(e));
 	e.titleId = title; e.timeStamp = stamp; e.imageSize = size;
-	e.levels = 0; e.signY = 1;
+	e.signX = 1; e.signY = 1;
 	_snprintf(e.name, sizeof(e.name) - 1, "Title %08X", (unsigned int)title);
-	bool yawOk = false;
-	for (size_t k = 0; k < tries && !yawOk; k++) {
-		const CamCandidate& c = yawCand[k];
-		e.yawAddr = c.addr; e.pitchAddr = 0;           // vertical stays on the stick for now
-		e.signX = c.sign;
-		e.unit = (uint8_t)CamGuessUnit(c.firstDelta * (1000.0f / (float)LEARN_WINDOW_MS) * 0.22f);
-		LearnLog("horizontal: trying %08x sign %d unit %hs", (unsigned int)e.yawAddr, (int)e.signX,
-			e.unit == CAM_UNIT_RADIANS ? "rad" : "deg");
-		g_learnTest = e;
-		MemoryBarrier();
-		g_learnAnswer = 0;
-		g_learnTestActive = 1;
-		g_learnState = LEARN_CONFIRM;
-		const int answer = LearnAsk(STR_LEARN_CONFIRM_FMT, STR_LEARN_BOX_TEST_H_FMT, STR_LEARN_BOX_ASK_H, (int)k + 1, (int)tries);
-		g_learnState = LEARN_RUNNING;
-		g_learnTestActive = 0;
-		if (answer == 0) { LearnLog("no answer - canceled"); LearnNotify(STR_LEARN_CANCELED); return; }
-		if (answer == 1) { yawOk = true; LearnLog("horizontal confirmed: %08x", (unsigned int)e.yawAddr); }
-		else LearnLog("horizontal rejected: %08x", (unsigned int)c.addr);
+	uint32_t yaw = 0, pitch = 0;               // camera addresses this session
+	bool keepYaw = false, keepPitch = false;   // axis from the saved line, path kept as is
+	LearnedCamera oldFull;                     // a saved line with both axes: F12 searches both again
+	memset(&oldFull, 0, sizeof(oldFull));
+	uint32_t oldYaw = 0, oldPitch = 0;
+	{
+		const int k = FindLearnedCamera(title);
+		if (k >= 0) {
+			const LearnedCamera old = g_learned[k];
+			uint32_t y = 0, p = 0;
+			CamResolve(old, LearnRead32Cb, 0, &y, &p);
+			if (y && !p) { e = old; yaw = y; keepYaw = true; }
+			else if (p && !y) { e = old; pitch = p; keepPitch = true; }
+			else if (y && p) { oldFull = old; oldYaw = y; oldPitch = p; }
+			LearnLog("saved line for this build: yaw %08x pitch %08x - %hs", (unsigned int)y, (unsigned int)p,
+				keepYaw ? "vertical only" : keepPitch ? "horizontal only" : "full search");
+		}
 	}
-	if (!yawOk) {
-		// No horizontal camera: no point looking for the vertical one.
-		LearnLog("no horizontal camera confirmed - stop");
-		LearnResult(persistentCount == 0 ? STR_LEARN_RECOMPUTED : STR_LEARN_NOT_FOUND);
-		return;
+	bool anyPersistent = false;
+
+	// --- 1. Horizontal ---
+	if (!keepYaw) {
+		const size_t n = LearnSearchAxis(false, lim, &aborted);
+		if (aborted) { LearnStick(0, 0); LearnLog("canceled"); LearnNotify(STR_LEARN_CANCELED); return; }
+		for (size_t i = 0; i < n; i++) anyPersistent |= g_learnCand[i].persistent != 0;
+		LearnNotifyInt3(STR_LEARN_STATS_H_FMT, (int)g_learnStatScan, (int)g_learnStatChecked, (int)n);
+		if (n > 0) {
+			CamCandidate c;
+			const int r = LearnConfirmAxis(g_learnCand, n, false, e, &c);
+			if (r < 0) { LearnStick(0, 0); LearnLog("canceled"); LearnNotify(STR_LEARN_CANCELED); return; }
+			if (r == 1) {
+				yaw = c.addr; e.signX = c.sign;
+				const float move = c.firstDelta * (1000.0f / (float)LEARN_WINDOW_MS) * 0.22f;
+				bool speedOnly = false;
+				e.unit = (uint8_t)CamGuessUnitSeen(c, false, move, &speedOnly);
+				LearnLog("horizontal: %08x sign %d unit %hs (values %d..%d, move %d, /1000)%hs", (unsigned int)yaw, (int)e.signX,
+					e.unit == CAM_UNIT_RADIANS ? "rad" : "deg", (int)(c.minSeen * 1000.0f), (int)(c.maxSeen * 1000.0f),
+					(int)(move * 1000.0f), speedOnly ? " - unit from speed only" : "");
+			}
+		}
+		if (!yaw) LearnLog("no horizontal camera confirmed - the vertical is searched anyway");
 	}
 
-	// --- 2. Vertical, only now ---
-	const int goV = LearnBox(WTr(STR_LEARN_BOX_VERTICAL), 2, STR_LEARN_BTN_OK, STR_LEARN_BTN_STOP, STR_LEARN_BTN_STOP);
-	if (goV == -2) LearnNotify(STR_LEARN_VERTICAL_START);
-	else if (goV != 0) { LearnLog("canceled"); LearnNotify(STR_LEARN_CANCELED); return; }
-	if (!LearnWait(1500)) { LearnLog("canceled"); LearnNotify(STR_LEARN_CANCELED); return; }
-	g_learnInject = 1;
-	static CamCandidate pitchCand[8];
-	size_t np = 0;
-	int8_t signY = 1;
-	const uint32_t nearPitch = LearnFindPitchNear(e.yawAddr, &signY, lim, &aborted);
-	if (aborted) { LearnLog("canceled"); LearnNotify(STR_LEARN_CANCELED); return; }
-	if (nearPitch) {
-		memset(&pitchCand[0], 0, sizeof(pitchCand[0]));
-		pitchCand[0].addr = nearPitch; pitchCand[0].sign = signY;
-		np = 1;
-		g_learnStatScan = 8; g_learnStatChecked = 1;
-	} else {
-		LearnLog("pitch not next to the yaw - full vertical search");
-		const size_t found = LearnSearchAxis(true, lim, &aborted);
-		if (aborted) { LearnLog("canceled"); LearnNotify(STR_LEARN_CANCELED); return; }
-		np = 0;
-		for (size_t i = 0; i < found && np < 8; i++) if (g_learnCand[i].persistent) pitchCand[np++] = g_learnCand[i];
-		if (np == 0) for (size_t i = 0; i < found && np < 2; i++) pitchCand[np++] = g_learnCand[i];
+	// --- 2. Vertical ---
+	// Stopped here (Stop button, Backspace): the horizontal found is still saved
+	// (HB 2026-11-20: "why doesn't F12 keep what it found?").
+	bool stoppedV = false;
+	if (!keepPitch) do {
+		const int goV = LearnBox(WTr(yaw ? STR_LEARN_BOX_VERTICAL : STR_LEARN_BOX_NO_H), 2, STR_LEARN_BTN_OK, STR_LEARN_BTN_STOP, STR_LEARN_BTN_STOP);
+		if (goV == -2) LearnNotify(STR_LEARN_VERTICAL_START);
+		else if (goV != 0) { stoppedV = true; break; }
+		if (!LearnWait(1500)) { stoppedV = true; break; }
+		g_learnInject = 1;
+		LearnedCamera test = e;                    // the vertical is tried with the horizontal found
+		test.levels = 0; test.base = 0; test.off1 = 0; test.yawAddr = yaw;
+		CamCandidate c;
+		int r = 0;
+		if (yaw) {
+			int8_t signY = 1;
+			CamCandidate seen;
+			memset(&seen, 0, sizeof(seen));
+			const uint32_t nearPitch = LearnFindPitchNear(yaw, &signY, &seen, lim, &aborted);
+			if (aborted) { stoppedV = true; break; }
+			if (nearPitch) {
+				memset(&c, 0, sizeof(c));
+				c.addr = nearPitch; c.sign = signY; c.persistent = 1;
+				c.minSeen = seen.minSeen; c.maxSeen = seen.maxSeen;
+				c.firstDelta = (float)signY * (e.unit == CAM_UNIT_RADIANS ? 0.1f : 10.0f);   // only its unit matters
+				r = LearnConfirmAxis(&c, 1, true, test, &c);
+				if (r < 0) { stoppedV = true; break; }
+			}
+		}
+		if (r == 0) {
+			LearnLog("pitch not next to the yaw - full vertical search");
+			g_learnInject = 1;
+			const size_t found = LearnSearchAxis(true, lim, &aborted);
+			if (aborted) { stoppedV = true; break; }
+			for (size_t i = 0; i < found; i++) anyPersistent |= g_learnCand[i].persistent != 0;
+			LearnNotifyInt3(STR_LEARN_STATS_V_FMT, (int)g_learnStatScan, (int)g_learnStatChecked, (int)found);
+			if (found > 0) r = LearnConfirmAxis(g_learnCand, found, true, test, &c);
+			if (r < 0) { stoppedV = true; break; }
+		}
+		if (r == 1) {
+			pitch = c.addr; e.signY = c.sign;
+			const float move = c.firstDelta * (1000.0f / (float)LEARN_WINDOW_MS) * 0.22f;
+			bool speedOnly = false;
+			const CamUnit pu = CamGuessUnitSeen(c, true, move, &speedOnly);
+			if (!yaw) e.unit = (uint8_t)pu;
+			else if (pu == CAM_UNIT_DEGREES && !speedOnly && e.unit == CAM_UNIT_RADIANS) {
+				e.unit = CAM_UNIT_DEGREES;      // same object: the vertical proves the unit of both
+				LearnLog("unit changed to deg: the vertical's values can only be degrees");
+			}
+			LearnLog("vertical: %08x sign %d (values %d..%d, move %d, /1000)%hs", (unsigned int)pitch, (int)e.signY,
+				(int)(c.minSeen * 1000.0f), (int)(c.maxSeen * 1000.0f), (int)(move * 1000.0f),
+				speedOnly ? " - unit from speed only" : "");
+		} else {
+			LearnLog("no vertical camera confirmed");
+		}
+	} while (0);
+	if (stoppedV) {
+		g_learnInject = 0;
+		LearnStick(0, 0);
+		if (!yaw || g_lastTitleId != g_learnTitle) { LearnLog("canceled"); LearnNotify(STR_LEARN_CANCELED); return; }
+		LearnLog("vertical stopped - the horizontal is saved");
+		g_learnAbort = 0;                          // same game: let the pointer search run
 	}
 	g_learnInject = 0;
 	LearnStick(0, 0);
-	LearnNotifyInt3(STR_LEARN_STATS_V_FMT, (int)g_learnStatScan, (int)g_learnStatChecked, (int)np);
-	if (!LearnWait(2500)) { LearnLog("canceled"); LearnNotify(STR_LEARN_CANCELED); return; }
-
-	bool pitchOk = false;
-	for (size_t k = 0; k < np && !pitchOk; k++) {
-		e.pitchAddr = pitchCand[k].addr;
-		e.signY = pitchCand[k].sign;
-		LearnLog("vertical: trying %08x sign %d", (unsigned int)e.pitchAddr, (int)e.signY);
-		g_learnTest = e;
-		MemoryBarrier();
-		g_learnAnswer = 0;
-		g_learnTestActive = 1;
-		g_learnState = LEARN_CONFIRM;
-		const int answer = LearnAsk(STR_LEARN_CONFIRM_V_FMT, STR_LEARN_BOX_TEST_V_FMT, STR_LEARN_BOX_ASK_V, (int)k + 1, (int)np);
-		g_learnState = LEARN_RUNNING;
-		g_learnTestActive = 0;
-		if (answer == 0) { LearnLog("no answer - canceled"); LearnNotify(STR_LEARN_CANCELED); return; }
-		if (answer == 1) { pitchOk = true; LearnLog("vertical confirmed: %08x", (unsigned int)e.pitchAddr); }
-		else LearnLog("vertical rejected: %08x", (unsigned int)e.pitchAddr);
-	}
-	if (!pitchOk) {
-		e.pitchAddr = 0; e.signY = 1;              // horizontal only: vertical stays on the stick
-		LearnLog("no vertical camera confirmed - horizontal only");
-	}
 	LearnLog("search took %u ms", (unsigned int)(GetTickCount() - tStart));
-
-	// --- 3. Permanent address, then save ---
-	const bool inExe = e.yawAddr >= base && e.yawAddr < base + size;
-	bool permanent = inExe;
-	if (!inExe) {
-		LearnNotify(STR_LEARN_SAVING);
-		LearnedCamera p = e;
-		if (LearnFindPointerPath(e.yawAddr, e.pitchAddr, &p)) { e = p; permanent = true; }
+	if (!yaw && !pitch) {
+		LearnResult(anyPersistent ? STR_LEARN_NOT_FOUND : STR_LEARN_RECOMPUTED);
+		return;
 	}
-	if (permanent) {
-		const bool ok = SaveLearnedCamera(e);
-		LearnLog(ok ? "saved (%d pointer level(s))" : "FAILED to save (%d pointer level(s))", (int)e.levels);
-		if (ok) LoadLearnedCameras();
-		LearnResult(!ok ? STR_LEARN_FAILED : e.pitchAddr ? STR_LEARN_SAVED : STR_LEARN_SAVED_H);
-	} else {
-		g_learnTest = e;
+
+	// A line with both axes was there and this search confirmed one only: the other axis stays
+	// as it was (2026-11-22, Metro 2033: a vertical alone replaced a line that had both).
+	if (oldYaw && !yaw && pitch) {
+		e.levels = oldFull.levels; e.base = oldFull.base; e.off1 = oldFull.off1; e.yawAddr = oldFull.yawAddr;
+		e.signX = oldFull.signX; e.unit = oldFull.unit;
+		yaw = oldYaw; keepYaw = true;
+		LearnLog("horizontal not found this time - the saved one is kept (%08x)", (unsigned int)yaw);
+	}
+	// The saved pitch is kept when it does not hang on the yaw, or on the same yaw.
+	if (oldPitch && yaw && !pitch && (oldFull.pitchMode || yaw == oldYaw)) {
+		e.pitchMode = oldFull.pitchMode; e.pitchLevels = oldFull.pitchLevels; e.pitchBase = oldFull.pitchBase;
+		e.pitchOff1 = oldFull.pitchOff1; e.pitchAddr = oldFull.pitchAddr; e.signY = oldFull.signY;
+		pitch = oldPitch; keepPitch = true;
+		LearnLog("vertical not found this time - the saved one is kept (%08x)", (unsigned int)pitch);
+	}
+
+	// --- 3. Permanent addresses, each axis on its own ---
+	LearnNotify(STR_LEARN_SAVING);
+	const bool yawNew = yaw && !keepYaw, pitchNew = pitch && !keepPitch;
+	bool yawPerm = keepYaw, pitchPerm = keepPitch;
+	if (yawNew) {
+		e.pitchMode = keepPitch ? e.pitchMode : 0;
+		if (yaw >= base && yaw < base + size) {
+			e.levels = 0; e.base = 0; e.off1 = 0; e.yawAddr = yaw; yawPerm = true;
+		} else {
+			LearnedCamera p = e;
+			p.pitchMode = 0; p.pitchAddr = 0;
+			if (LearnFindPointerPath(yaw, 0, &p)) { e.levels = p.levels; e.base = p.base; e.off1 = p.off1; e.yawAddr = p.yawAddr; yawPerm = true; }
+		}
+		if (g_learnAbort) { LearnLog("canceled"); LearnNotify(STR_LEARN_CANCELED); return; }
+	}
+	if (!yawPerm) { e.levels = 0; e.base = 0; e.off1 = 0; e.yawAddr = 0; }
+	if (pitchNew) {
+		const bool pitchInExe = pitch >= base && pitch < base + size;
+		const int32_t rel = yawPerm && yaw ? CamViewDistance(yaw, pitch) : 0;
+		e.pitchMode = 0; e.pitchLevels = 0; e.pitchBase = 0; e.pitchOff1 = 0; e.pitchAddr = 0;
+		if (yawPerm && e.levels > 0 && rel != 0 && rel > -0x4000 && rel < 0x4000) {
+			e.pitchAddr = (uint32_t)rel; pitchPerm = true;                        // same object as the yaw
+		} else if (yawPerm && e.levels == 0 && pitchInExe) {
+			e.pitchAddr = pitch; pitchPerm = true;                                // both fixed: old form
+		} else if (pitchInExe) {
+			e.pitchMode = 1; e.pitchAddr = pitch; pitchPerm = true;               // v4, fixed pitch
+		} else {
+			LearnedCamera q = e;
+			q.levels = 0; q.base = 0; q.off1 = 0; q.yawAddr = pitch; q.pitchMode = 0; q.pitchAddr = 0;
+			LearnLog("vertical: own pointer path (another object than the yaw)");
+			if (LearnFindPointerPath(pitch, 0, &q)) {
+				e.pitchMode = 1; e.pitchLevels = q.levels; e.pitchBase = q.base; e.pitchOff1 = q.off1; e.pitchAddr = q.yawAddr;
+				pitchPerm = true;
+			}
+		}
+		if (g_learnAbort) { LearnLog("canceled"); LearnNotify(STR_LEARN_CANCELED); return; }
+	}
+	if (!pitchPerm && !keepPitch) { e.pitchMode = 0; e.pitchAddr = 0; }
+	const bool hasYaw = e.levels > 0 || e.yawAddr != 0;
+	const bool hasPitch = e.pitchMode ? (e.pitchLevels > 0 || e.pitchAddr != 0) : (hasYaw && e.pitchAddr != 0);
+	if (!hasYaw && !hasPitch) {
+		// No permanent address at all: this session only, at the addresses found.
+		LearnedCamera s = e;
+		s.levels = 0; s.base = 0; s.off1 = 0; s.yawAddr = yaw;
+		s.pitchMode = pitch ? 1 : 0; s.pitchLevels = 0; s.pitchBase = 0; s.pitchOff1 = 0; s.pitchAddr = pitch;
+		g_learnTest = s;
 		MemoryBarrier();
-		g_learnTestActive = 2;                      // this session only, until the game changes
+		g_learnTestActive = 2;                      // until the game changes
 		LearnLog("no permanent address found - active for this session only");
 		LearnResult(STR_LEARN_SESSION_ONLY);
+		return;
 	}
+	if (yaw && !yawPerm) LearnLog("horizontal %08x: no permanent address - not saved", (unsigned int)yaw);
+	if (pitch && !pitchPerm) LearnLog("vertical %08x: no permanent address - not saved", (unsigned int)pitch);
+	const bool ok = SaveLearnedCamera(e);
+	char line[200];
+	if (CamFormatLine(e, line, sizeof(line)) > 0) LearnLog("%hs: %hs", ok ? "saved" : "FAILED to save", line);
+	if (ok) LoadLearnedCameras();
+	LearnResult(!ok ? STR_LEARN_FAILED : (hasYaw && hasPitch) ? STR_LEARN_SAVED : hasYaw ? STR_LEARN_SAVED_H : STR_LEARN_SAVED_V);
 }
 
 // Memory for the duration of the search only.
@@ -3354,9 +4025,10 @@ static void CameraLearnRun() {
 	while (cap >= 4096) {
 		g_learnCand = (CamCandidate*)malloc(cap * sizeof(CamCandidate));
 		g_learnNow = g_learnCand ? (float*)malloc(cap * sizeof(float)) : 0;
-		if (g_learnCand && g_learnNow) break;
-		free(g_learnCand); free(g_learnNow);
-		g_learnCand = 0; g_learnNow = 0;
+		g_learnPushed = g_learnNow ? (float*)malloc(cap * sizeof(float)) : 0;
+		if (g_learnCand && g_learnNow && g_learnPushed) break;
+		free(g_learnCand); free(g_learnNow); free(g_learnPushed);
+		g_learnCand = 0; g_learnNow = 0; g_learnPushed = 0;
 		cap /= 2;
 	}
 	if (!g_learnCand) {
@@ -3367,8 +4039,8 @@ static void CameraLearnRun() {
 	LEARN_MAX_CANDIDATES = cap;
 	CameraLearnRunInner();
 	free(g_learnBefore); g_learnBefore = 0; g_learnBlockBytes = 0;
-	free(g_learnCand); free(g_learnNow);
-	g_learnCand = 0; g_learnNow = 0;
+	free(g_learnCand); free(g_learnNow); free(g_learnPushed);
+	g_learnCand = 0; g_learnNow = 0; g_learnPushed = 0;
 	LEARN_MAX_CANDIDATES = 0;
 }
 
@@ -3382,6 +4054,7 @@ DWORD WINAPI CameraLearnThreadProc(LPVOID) {
 	}
 	if (g_learnCand) { free(g_learnCand); g_learnCand = 0; }   // after an exception inside the search
 	if (g_learnNow)  { free(g_learnNow);  g_learnNow = 0; }
+	if (g_learnPushed) { free(g_learnPushed); g_learnPushed = 0; }
 	LEARN_MAX_CANDIDATES = 0;
 	if (g_learnBefore) { free(g_learnBefore); g_learnBefore = 0; g_learnBlockBytes = 0; }
 	LearnStick(0, 0);
@@ -3392,6 +4065,35 @@ DWORD WINAPI CameraLearnThreadProc(LPVOID) {
 	return 0;
 }
 
+// Pointer stability of the learned camera in use (see CamStability), sampled
+// here on the polling thread, out of step with the game's frames: the game
+// thread (MouseHookLearned) only writes through g_learnedSafeYaw.
+static void LearnedStabilityPoll() {
+	static CamStability s_st, s_sp;
+	static int32_t s_idx = -1, s_count = -1;
+	static uint32_t s_title = 0;
+	const DWORD now = GetTickCount();
+	const int32_t i = g_learnedActiveIdx, count = g_learnedCount;
+	if (i < 0 || i >= count || (now - g_learnedActiveTick) > 3000) { g_learnedSafeYaw = 0; g_learnedSafePitch = 0; return; }
+	if (i != s_idx || count != s_count || g_lastTitleId != s_title) {
+		CamStabilityReset(&s_st);
+		CamStabilityReset(&s_sp);
+		s_idx = i; s_count = count; s_title = g_lastTitleId;
+	}
+	const LearnedCamera e = g_learned[i];
+	uint32_t yaw = 0, pitch = 0;
+	CamResolve(e, LearnRead32Cb, 0, &yaw, &pitch);
+	const bool wasFlaky = s_st.flaky != 0, wasFlakyP = s_sp.flaky != 0;
+	g_learnedSafeYaw = CamStabilityFeed(&s_st, e.levels > 0 ? yaw : 0, now);
+	g_learnedSafePitch = CamStabilityFeed(&s_sp, (e.pitchMode && e.pitchLevels > 0) ? pitch : 0, now);
+	if (s_st.flaky && !wasFlaky)
+		FileLog("Direct aim: \"%hs\" - pointer [%08x] keeps moving to other objects (%u changes), horizontal off until the game changes",
+			e.name, (unsigned int)e.base, (unsigned int)s_st.changes);
+	if (s_sp.flaky && !wasFlakyP)
+		FileLog("Direct aim: \"%hs\" - pitch pointer [%08x] keeps moving to other objects (%u changes), vertical off until the game changes",
+			e.name, (unsigned int)e.pitchBase, (unsigned int)s_sp.changes);
+}
+
 // Polling thread, every tick: keys, start, notifications.
 static void CameraLearnPoll(int keyCode) {
 	static int s_hold = 0;
@@ -3399,6 +4101,7 @@ static void CameraLearnPoll(int keyCode) {
 	static int s_prevKey = -1;
 	const bool edge = (keyCode != s_prevKey);
 	s_prevKey = keyCode;
+	LearnedStabilityPoll();
 
 	if (g_learnMsgPending) {
 		g_learnMsgPending = 0;
@@ -3480,6 +4183,10 @@ static void ApplyLiveOverrides(EffectiveMouseSettings& e, uint32_t titleId) {
 	if (adzY >= 0) e.antiDeadzoneY = adzY;
 	else if (adz >= 0 && yFollowsX) e.antiDeadzoneY = adz;
 	if (sm >= 0)  e.smoothingMs = sm;
+	if (g_liveGimxOn && e.gimxOn) {
+		e.gimxDeadZone = g_liveGimxDz; e.gimxMultX = g_liveGimxMultX; e.gimxMultY = g_liveGimxMultY;
+		e.gimxExponent = g_liveGimxExp; e.gimxFilter = g_liveGimxFilter;
+	}
 #else
 	(void)e; (void)titleId;
 #endif
@@ -3738,7 +4445,7 @@ static void RunGentleUsbRescan() {
 // thread, kernel 17559 only, routine prologue checked. Only the ports listed in
 // usb_port_reset.txt ("controller:port" per line, e.g. "3:0") are touched, one every
 // 3 s, once per boot: the port map differs between consoles (HB's Slim: front =
-// 3:0 and 3:1, rear = 2:0 2:2 2:3, Wi-Fi on controller 1). No file = nothing reset.
+// 3:0 and 3:1, rear = 2:0 2:2 2:3, Wi-Fi on controller 1). No file = 3:0 and 3:1 (2026-12-01).
 // An empty port is skipped.
 #define K_NODE_POOL_BYTES 0x1000
 static DWORD g_portResetList[8][2];
@@ -3756,7 +4463,23 @@ static void ReadPortResetList() {
 	char path[128];
 	StudioPath(path, sizeof(path), "usb_port_reset.txt");
 	std::ifstream f(path);
-	if (!f.is_open()) return;
+	if (!f.is_open()) {
+		// No file (2026-12-01, HB: a fresh install has no file, so devices plugged at power-on
+		// needed a replug): the two front ports of the Slim, 3:0 and 3:1, as the optional file
+		// of the zip. Not when the working folder is on a USB stick (that port may hold it).
+		// An empty usb_port_reset.txt turns this off; a file with ports replaces it.
+		// shortcut: the Slim port map (docs/USB_RESET.md); on a Fat 3:0 / 3:1 may be other
+		// ports - an empty port is skipped, a filled one re-enumerates. Revisit with Fat logs.
+		if (strncmp(g_studioDrive, "X360U", 5) == 0 || strncmp(g_studioDrive, "Usb", 3) == 0) {
+			FileLog("USB port reset: no usb_port_reset.txt, working folder on USB (%hs) - nothing reset", g_studioDrive);
+			return;
+		}
+		g_portResetList[0][0] = 3; g_portResetList[0][1] = 0;
+		g_portResetList[1][0] = 3; g_portResetList[1][1] = 1;
+		g_portResetCount = 2;
+		FileLog("USB port reset: no usb_port_reset.txt - front ports 3:0 and 3:1 by default");
+		return;
+	}
 	std::string line;
 	while (std::getline(f, line) && g_portResetCount < 8) {
 		unsigned c = 9, pt = 9;
@@ -4822,9 +5545,17 @@ void HidFillButtonsReport(
 	HidButtonMapEntry mergedButtons[MAX_MERGED_BUTTONS];
 	uint8_t effButtonCount = ResolveMergedButtonMap(map, g_lastTitleId, mergedButtons, MAX_MERGED_BUTTONS);
 	const HidButtonMapEntry* buttonMap = mergedButtons;
+	// Macros of the running game only (turbo / macros never on the dashboard, 2026-11-28).
+	uint8_t effMacroCount = 0;
+	const HidButtonMacro* effMacros = IsGameTitle(g_lastTitleId) ? ResolveEffectiveMacros(map, g_lastTitleId, &effMacroCount) : nullptr;
+	if (!effMacros) effMacroCount = 0;
 
 	for (uint8_t i = 0; i < effButtonCount; i++) {
 		const auto& entry = buttonMap[i];
+		bool isMacroTrigger = false;
+		for (uint8_t m = 0; m < effMacroCount && m < MAX_MACROS; m++)
+			if (effMacros[m].idx == entry.idx) { isMacroTrigger = true; break; }
+		if (isMacroTrigger) continue;
 
 		HID_ReportItem_t* item = FindButtonItem(info, entry.idx, reportId);
 		if (item && USB_GetHIDReportItemInfo(reportId, payload, item)) {
@@ -4835,8 +5566,8 @@ void HidFillButtonsReport(
 	// Macros: only which pad buttons are held here; XInputdReadStateHook plays them,
 	// it is called at each game read, so the steps follow the game's own timing.
 	out->macroHeld = 0;
-	for (uint8_t i = 0; i < map->macroCount && i < MAX_MACROS; i++) {
-		HID_ReportItem_t* item = FindButtonItem(info, map->macros[i].idx, reportId);
+	for (uint8_t i = 0; i < effMacroCount && i < MAX_MACROS; i++) {
+		HID_ReportItem_t* item = FindButtonItem(info, effMacros[i].idx, reportId);
 		if (item && USB_GetHIDReportItemInfo(reportId, payload, item) && item->Value) out->macroHeld |= (uint16_t)(1u << i);
 	}
 
@@ -5084,7 +5815,9 @@ void HidFillMouseState(
 	if (effButtonCount > 0) {
 		for (uint8_t i = 0; i < effButtonCount; i++) {
 			const auto& entry = effButtonMap[i];
-			HID_ReportItem_t* item = FindButtonItem(info, entry.idx, reportId);
+			const int bit = MouseIdxToBit(entry.idx);
+			if (bit < 0) continue;   // wheel binding, see FindWheelOverride
+			HID_ReportItem_t* item = FindButtonItem(info, (uint8_t)bit, reportId);
 			if (item && USB_GetHIDReportItemInfo(reportId, payload, item)) {
 				out->*entry.field = (uint8_t)item->Value;
 			}
@@ -5374,8 +6107,9 @@ void HidFillBootMouseState(const uint8_t* payload, ButtonsReport* out, Controlle
 	if (effButtonCount > 0) {
 		for (uint8_t i = 0; i < effButtonCount; i++) {
 			const auto& entry = effButtonMap[i];
-			if (entry.idx < 8)
-				out->*entry.field = (buttonsByte >> entry.idx) & 1;
+			const int bit = MouseIdxToBit(entry.idx);
+			if (bit >= 0 && bit < 8)
+				out->*entry.field = (buttonsByte >> bit) & 1;
 		}
 		return;
 	}
@@ -5622,8 +6356,10 @@ static void UpdateKnownDevicesFile(uint16_t vid, uint16_t pid, bool isMouse, con
 }
 
 static void DetachControllerMaps() {
-	for (int i = 0; i < 4; i++)
+	for (int i = 0; i < 4; i++) {
 		connectedControllers[i].map = nullptr;
+		g_xpadMap[i] = nullptr;
+	}
 	// Les autres coeurs doivent voir les pointeurs nuls AVANT que les tables
 	// soient modifiees (AUDIT_2026-09.md, C3). L'ancienne generation n'est
 	// de toute facon plus liberee immediatement (C4, ClearDynamicMappings).
@@ -5641,6 +6377,170 @@ static void RebindControllerMaps() {
 				connectedControllers[i].productId);
 		} else {
 			connectedControllers[i].map = nullptr;
+		}
+		g_xpadMap[i] = FindMapping(XBOX_PAD_VID, XboxPadPid(i));
+	}
+}
+
+// --- Original Xbox 360 controllers (2026-11-28) ----------------------------
+static void XPadLearnCtx(DWORD ctx, int slot) {
+	if (g_xpadCtx[slot] == ctx) return;
+	for (int i = 0; i < 4; i++)
+		if (i != slot && g_xpadCtx[i] == ctx) g_xpadCtx[i] = 0;   // replugged on another slot
+	g_xpadCtx[slot] = ctx;
+	g_xpadAnyLearned = true;
+	FileLog("Original controller: context %08x = player %d", (unsigned int)ctx, slot + 1);
+}
+
+// Slot of a real controller read; -1 = not learned yet (left alone for a second).
+static int XPadSlotOfCtx(DWORD ctx) {
+	for (int i = 0; i < 4; i++)
+		if (g_xpadCtx[i] == ctx) return i;
+	return g_xpadAnyLearned ? -1 : 0;   // shortcut: if learning never works, one setting for all (spec fallback)
+}
+
+// Called from XInputdReadStateHook for every real controller read: memory work only.
+static void XPadOnRead(DWORD ctx, PDWORD pkt, PXINPUT_GAMEPAD pad) {
+	static XPad s_last[4];
+	static DWORD s_bump[4];
+	static DWORD s_pktCtx[8];        // last packet number given, per device context
+	static uint32_t s_pktLast[8];
+	if (g_mergeInternalRead) return;
+	// A game read during the probe is not a probe (another thread).
+	const bool pollRead = g_pollRealRead && g_xpadPollThread != 0 && GetCurrentThreadId() == g_xpadPollThread;
+	const int probe = g_xpadProbeSlot;
+	const int slot = pollRead ? probe : XPadSlotOfCtx(ctx);
+	if (slot < 0 || slot > 3) return;
+	if (pollRead) XPadLearnCtx(ctx, slot);
+	const DWORD now = GetTickCount();
+	XPad xp;
+	xp.buttons = pad->wButtons; xp.lt = pad->bLeftTrigger; xp.rt = pad->bRightTrigger;
+	xp.lx = pad->sThumbLX; xp.ly = pad->sThumbLY; xp.rx = pad->sThumbRX; xp.ry = pad->sThumbRY;
+	g_xpadCells[slot] = XPadCells(xp);
+	g_xpadSeen[slot] = now ? now : 1;
+	if (xp.buttons & 0x0400) g_xpadGuideSeen = true;
+	if (pollRead) return;   // our own read: raw, and no timer touched from this thread
+	XPadSafetyTick(g_xpadState[slot], xp, now);
+	HidDeviceMapping* map = g_xpadMap[slot];
+	if (map && !g_remapPaused && !g_studioActive) {
+		XPadApply(map, g_lastTitleId, IsGameTitle(g_lastTitleId), g_xpadState[slot], now, &xp);
+		pad->wButtons = xp.buttons; pad->bLeftTrigger = xp.lt; pad->bRightTrigger = xp.rt;
+	}
+	// A new packet number when what the game gets changes (turbo pulses with the
+	// raw pad unchanged). Only ever grows, like s_mergeBump.
+	if (memcmp(&xp, &s_last[slot], sizeof(xp)) != 0) { s_last[slot] = xp; s_bump[slot]++; }
+	if (pkt && s_bump[slot]) {
+		// Never lower for this controller, even when its slot (and so its bump) changes.
+		int e = -1;
+		for (int i = 0; i < 8 && e < 0; i++) if (s_pktCtx[i] == ctx) e = i;
+		for (int i = 0; i < 8 && e < 0; i++) if (s_pktCtx[i] == 0) { s_pktCtx[i] = ctx; s_pktLast[i] = 0; e = i; }
+		if (e < 0) { e = (int)(ctx & 7); s_pktCtx[e] = ctx; s_pktLast[e] = 0; }   // shortcut: 8 contexts at most, a 9th reuses one
+		*pkt = XPadPacket(*pkt, s_bump[slot], &s_pktLast[e]);
+	}
+}
+
+static bool XPadSeenRecently(int slot, DWORD now) {
+	const DWORD seen = g_xpadSeen[slot];
+	return seen != 0 && now - seen < 3000;
+}
+
+static bool AnyXboxPadSeen() {
+	const DWORD now = GetTickCount();
+	for (int i = 0; i < 4; i++)
+		if (XPadSeenRecently(i, now)) return true;
+	return false;
+}
+
+// input_state.json "xBtn": "1:0x0001;2:0x0010" (player: raw held cells), seen slots only.
+static void FormatXboxPadButtons(char* out, int cap) {
+	const DWORD now = GetTickCount();
+	int p = 0;
+	out[0] = '\0';
+	for (int i = 0; i < 4 && p < cap - 16; i++) {
+		if (!XPadSeenRecently(i, now)) continue;
+		const int w = _snprintf(out + p, cap - p - 1, "%s%d:0x%04x", p ? ";" : "", i + 1, (unsigned int)g_xpadCells[i]);
+		if (w <= 0) break;
+		p += w;
+	}
+	out[cap - 1] = '\0';
+}
+
+// Reads each free slot once (polling thread): the hook learns its device context.
+static void XPadProbeSlots() {
+	for (int u = 0; u < 4; u++) {
+		bool isOurs = false;
+		for (int i = 0; i < 4; i++)
+			if (connectedControllers[i].controllerDriver && connectedControllers[i].userIndex == u) { isOurs = true; break; }
+		if (isOurs) continue;
+		XINPUT_STATE state;
+		memset(&state, 0, sizeof(state));
+		g_xpadProbeSlot = u;
+		g_pollRealRead = true;
+		XInputGetState(u, &state);
+		g_pollRealRead = false;
+		g_xpadProbeSlot = -1;
+	}
+}
+
+static bool AnyMacrosForTitle(DWORD title) {
+	uint8_t n = 0;
+	for (int i = 0; i < 4; i++) {
+		const Controller& c = connectedControllers[i];
+		if (c.controllerDriver && c.map && !c.isMouse && !c.isKeyboard && ResolveEffectiveMacros(c.map, title, &n) && n) return true;
+		if (g_xpadMap[i] && XPadSeenRecently(i, GetTickCount()) && ResolveEffectiveMacros(g_xpadMap[i], title, &n) && n) return true;
+	}
+	return false;
+}
+
+// Polling thread: once per session, the first problem line goes to the pending file
+// (kept across reboots until the Studio sends or drops it), then one notification.
+static void ReportPollTick() {
+	if (g_reportState != 1) return;
+	static DWORD s_lastTry = 0;
+	const DWORD now = GetTickCount();
+	if (s_lastTry && now - s_lastTry < 5000) return;   // disk not ready yet: retry every 5 s
+	s_lastTry = now;
+	char path[128];
+	StudioPath(path, sizeof(path), "X360Remap_report_pending.txt");
+	std::ofstream o(path, std::ios::binary | std::ios::trunc);
+	if (!o.is_open()) return;
+	o << g_reportLine << "\r\n";
+	o.close();
+	g_reportState = 2;
+	FileLog("Problem report pending: X360Remap_report_pending.txt written");
+	FlushLogBuffer();   // disk BEFORE XNotifyUI, same precaution as everywhere else
+	XNotifyUI(XNOTIFYUI_CUSTOM, (PWCHAR)WTr(STR_REPORT_PENDING));
+}
+
+// Polling thread, every loop: learning, notifications (never from the hook).
+static void XPadPollTick() {
+	const DWORD now = GetTickCount();
+	if (!g_xpadPollThread) g_xpadPollThread = GetCurrentThreadId();
+	static DWORD s_lastProbe = 0;
+	if (now - s_lastProbe >= 1000) {
+		s_lastProbe = now;
+		XPadProbeSlots();
+		for (int i = 0; i < 4; i++) g_xpadMap[i] = FindMapping(XBOX_PAD_VID, XboxPadPid(i));   // this thread is the only writer of the tables
+	}
+	for (int i = 0; i < 4; i++) {
+		if (!g_xpadState[i].notifySuspend) continue;
+		g_xpadState[i].notifySuspend = false;
+		FileLog("Original controller player %d: safety exit held 3 s, original buttons until reboot", i + 1);
+		XNotifyUI(XNOTIFYUI_CUSTOM, (PWCHAR)WTr(STR_XPAD_SUSPENDED));
+	}
+	static bool s_guideLogged = false;
+	if (g_xpadGuideSeen && !s_guideLogged) {
+		s_guideLogged = true;
+		FileLog("Original controller: Guide bit 0x0400 seen in the hooked read (research R2)");
+	}
+	// Once per game, a few seconds after it starts.
+	static DWORD s_macroTitle = 0xFFFFFFFF;
+	const DWORD title = g_lastTitleId;
+	if (title != s_macroTitle && now - g_titleStableSince > 3000) {
+		s_macroTitle = title;
+		if (IsGameTitle(title) && AnyMacrosForTitle(title)) {
+			FileLog("Turbo / macros active for title %08x", (unsigned int)title);
+			XNotifyUI(XNOTIFYUI_CUSTOM, (PWCHAR)WTr(STR_MACROS_ACTIVE));
 		}
 	}
 }
@@ -5722,6 +6622,14 @@ static void FormatConnectedDevices(char* out, int cap) {
 		if (w <= 0) break;
 		p += w;
 	}
+	// x = original Xbox 360 controller read in the last 3 s (2026-11-28).
+	const DWORD now = GetTickCount();
+	for (int i = 0; i < 4 && p < cap - 16; i++) {
+		if (!XPadSeenRecently(i, now)) continue;
+		int w = _snprintf(out + p, cap - p - 1, "%sx:%04x:%04x", p ? ";" : "", (unsigned int)XBOX_PAD_VID, (unsigned int)XboxPadPid(i));
+		if (w <= 0) break;
+		p += w;
+	}
 	out[cap - 1] = '\0';
 }
 
@@ -5749,8 +6657,55 @@ static void LogCapturedKeyReports() {
 	}
 }
 
+// Studio cursor from EVERY mouse (2026-11-30, HB: some mice move in games but not in
+// the Studio, the wheel still works). It used to drain only the first device flagged
+// mouse; a mouse with two HID interfaces, or a second mouse, moved nothing. Games read
+// each player's mouse, so they were fine. Keyboards already used every device.
+static void DrainStudioMice(int32_t& dx, int32_t& dy, int32_t& wheel, int& mask, uint8_t& button) {
+	dx = dy = wheel = 0; mask = 0; button = 0xFF;
+	for (int i = 0; i < 4; i++) {
+		Controller& m = connectedControllers[i];
+		if (!m.controllerDriver || !m.isMouse) continue;
+		// Atomic read + reset: the USB callback adds to these on another core.
+		dx    += (int32_t)InterlockedExchange((volatile LONG*)&m.cursorAccumX, 0);
+		dy    += (int32_t)InterlockedExchange((volatile LONG*)&m.cursorAccumY, 0);
+		wheel += (int32_t)InterlockedExchange((volatile LONG*)&m.uiWheelAccum, 0);
+		mask  |= m.lastMouseButtonsMask;
+		if (button == 0xFF) button = m.lastMouseButtonIdx;
+	}
+}
+
+// --- Live input for the Studio, in memory (2026-11-30) ---------------------
+// Tester Kasara (and Daniel before): "HDD:" never opens from the plugin, the
+// working folder is our X360R: link, and input_state.json is then NOT written
+// (see g_studioDriveIsOwnLink): the Studio got no mouse / keyboard at all.
+// The same JSON is also kept in this block. The Studio finds it by scanning our
+// image for the two magic words AND self == its own address (self is set at run
+// time, so no stale copy can match), then copies it under the sequence lock.
+// No export: a system DLL with exports needs an XEX export container (IM1034).
+// Layout shared with application/live_input.h - change both together.
+// One writer (the polling thread).
+struct LiveInputBlock {
+	uint32_t magic1, magic2;     // 'X36R' 'LIVE'
+	LiveInputBlock* self;
+	volatile LONG seq;           // odd while being written
+	volatile LONG len;
+	char json[768];
+};
+static LiveInputBlock g_liveInput = { 0x58333652, 0x4C495645, nullptr, 0, 0, { 0 } };
+
+static void PublishLiveInput(const char* json, int len) {
+	if (len <= 0 || len >= (int)sizeof(g_liveInput.json)) return;
+	if (!g_liveInput.self) g_liveInput.self = &g_liveInput;
+	InterlockedIncrement(&g_liveInput.seq);
+	MemoryBarrier();
+	memcpy(g_liveInput.json, json, len);
+	g_liveInput.len = len;
+	MemoryBarrier();
+	InterlockedIncrement(&g_liveInput.seq);
+}
+
 static void WriteInputStateSnapshot() {
-	if (g_studioDriveIsOwnLink) return;   // see g_studioDriveIsOwnLink
 	int firstKeyboard = -1, firstMouse = -1;
 	for (int i = 0; i < 4; i++) {
 		if (!connectedControllers[i].controllerDriver)
@@ -5758,27 +6713,16 @@ static void WriteInputStateSnapshot() {
 		if (connectedControllers[i].isKeyboard && !connectedControllers[i].isExtraKeyboardIf && firstKeyboard == -1) firstKeyboard = i;
 		if (connectedControllers[i].isMouse && firstMouse == -1)       firstMouse = i;
 	}
-	if (firstKeyboard == -1 && firstMouse == -1 && !AnyUsbPad())
+	if (firstKeyboard == -1 && firstMouse == -1 && !AnyUsbPad() && !AnyXboxPadSeen())
 		return;
 
 	uint8_t keyRaw = AnyKeyboardKeyCode();
-	uint8_t mouseRaw = (firstMouse != -1) ? connectedControllers[firstMouse].lastMouseButtonIdx : 0xFF;
+	int32_t mouseDX, mouseDY, wheelDelta;
+	int mouseButtonsMask;
+	uint8_t mouseRaw;
+	DrainStudioMice(mouseDX, mouseDY, wheelDelta, mouseButtonsMask, mouseRaw);
 	int keyCode = (keyRaw == 0xFF) ? -1 : (int)keyRaw;
 	int mouseButton = (mouseRaw == 0xFF) ? -1 : (int)mouseRaw;
-
-	int32_t mouseDX = 0, mouseDY = 0, wheelDelta = 0;
-	int mouseButtonsMask = 0;
-	if (firstMouse != -1) {
-		Controller& m = connectedControllers[firstMouse];
-		// Lecture + remise a zero ATOMIQUES : le callback USB ajoute a ces
-		// compteurs en parallele, sur un autre coeur. Une lecture suivie d'une
-		// remise a zero separee pouvait perdre le mouvement arrive entre les
-		// deux - une des causes possibles des a-coups du curseur.
-		mouseDX    = (int32_t)InterlockedExchange((volatile LONG*)&m.cursorAccumX, 0);
-		mouseDY    = (int32_t)InterlockedExchange((volatile LONG*)&m.cursorAccumY, 0);
-		wheelDelta = (int32_t)InterlockedExchange((volatile LONG*)&m.uiWheelAccum, 0);
-		mouseButtonsMask = m.lastMouseButtonsMask;
-	}
 
 	char rawHex[40];
 	rawHex[0] = '\0';
@@ -5794,14 +6738,17 @@ static void WriteInputStateSnapshot() {
 		rawHex[sizeof(rawHex) - 1] = '\0';
 	}
 
-	char devs[80];
+	char devs[160];
 	FormatConnectedDevices(devs, sizeof(devs));
-	char json[512];
+	char xBtn[48];
+	FormatXboxPadButtons(xBtn, sizeof(xBtn));
+	char json[768];
 	int len = _snprintf(json, sizeof(json),
-		"{ \"keyCode\": %d, \"mouseButton\": %d, \"mouseDX\": %ld, \"mouseDY\": %ld, \"mouseButtons\": %d, \"wheelDelta\": %ld, \"rawLen\": %d, \"raw\": \"%hs\", \"rawSeq\": %lu, \"tick\": %lu, \"devs\": \"%hs\", \"padBtn\": \"0x%04lx\" }",
+		"{ \"keyCode\": %d, \"mouseButton\": %d, \"mouseDX\": %ld, \"mouseDY\": %ld, \"mouseButtons\": %d, \"wheelDelta\": %ld, \"rawLen\": %d, \"raw\": \"%hs\", \"rawSeq\": %lu, \"tick\": %lu, \"devs\": \"%hs\", \"padBtn\": \"0x%04lx\", \"xBtn\": \"%hs\" }",
 		keyCode, mouseButton, (long)mouseDX, (long)mouseDY, mouseButtonsMask, (long)wheelDelta,
-		(int)g_rawMouseLen, rawHex, (unsigned long)g_rawMouseSeq, GetTickCount(), devs, (unsigned long)g_padButtonsHeld);
-	if (len > 0) {
+		(int)g_rawMouseLen, rawHex, (unsigned long)g_rawMouseSeq, GetTickCount(), devs, (unsigned long)g_padButtonsHeld, xBtn);
+	if (len > 0 && len < (int)sizeof(json)) PublishLiveInput(json, len);
+	if (len > 0 && !g_studioDriveIsOwnLink) {
 		char statePath[128];
 		StudioPath(statePath, sizeof(statePath), "input_state.json");
 		std::ofstream f(statePath, std::ios::binary | std::ios::trunc);
@@ -5902,6 +6849,13 @@ static void WriteStatusFile() {
 			"%s\r\n    { \"vid\": \"%04x\", \"pid\": \"%04x\", \"name\": \"%s\", \"kind\": \"%s\", \"slot\": %d, \"mapped\": %s }",
 			first ? "" : ",", (unsigned int)c.vendorId, (unsigned int)c.productId, name, kind,
 			(int)(c.userIndex == 0xFF ? -1 : c.userIndex), c.map ? "true" : "false");
+		first = false;
+	}
+	for (int i = 0; i < 4 && p < (int)sizeof(json) - 200; i++) {   // original Xbox 360 controllers (2026-11-28)
+		if (!XPadSeenRecently(i, now)) continue;
+		p += _snprintf(json + p, sizeof(json) - p - 1,
+			"%s\r\n    { \"vid\": \"%04x\", \"pid\": \"%04x\", \"name\": \"Xbox 360 Controller\", \"kind\": \"xbox\", \"slot\": %d, \"mapped\": %s }",
+			first ? "" : ",", (unsigned int)XBOX_PAD_VID, (unsigned int)XboxPadPid(i), i, g_xpadMap[i] ? "true" : "false");
 		first = false;
 	}
 	if (p < (int)sizeof(json) - 16) p += _snprintf(json + p, sizeof(json) - p - 1, "%s]\r\n}\r\n", first ? "" : "\r\n  ");
@@ -6037,20 +6991,64 @@ static void UpdateHudLines() {
 		g_hudInfoUntil = now + g_hudInfoSecs * 1000;
 	}
 
-	static DWORD s_lastFps = 0, s_lastTemps = 0;
-	static int s_cpu = -1, s_gpu = -1;
+	static DWORD s_lastFps = 0, s_lastTemps = 0, s_lastSlow = 0, s_lastDisk = 0;
+	static int s_cpu = -1, s_gpu = -1, s_diskMB = -1, s_memMB = -1, s_link = -1;
+	const unsigned items = g_hudStatsItems;
 	// In a game only, never at boot: the read came in with the boot hangs of 2026-10-30.
-	if (g_hudShowStats && !g_hudNoTemps && g_hudGameReady && (now - s_lastTemps) >= 5000) {
+	if (g_hudShowStats && (items & HUD_ST_TEMPS) && !g_hudNoTemps && g_hudGameReady && (now - s_lastTemps) >= 5000) {
 		s_lastTemps = now;
 		ReadSmcTemps(&s_cpu, &s_gpu);
 	}
+	// The other reads: in a game too, and only for the items shown.
+	if (g_hudShowStats && g_hudGameReady && (now - s_lastSlow) >= 5000) {
+		s_lastSlow = now;
+		if (items & HUD_ST_MEM) {
+			MEMORYSTATUS ms;
+			ms.dwLength = sizeof(ms);
+			GlobalMemoryStatus(&ms);
+			s_memMB = (int)(ms.dwAvailPhys / (1024 * 1024));
+		}
+		if (items & HUD_ST_NET) s_link = (int)NetDll_XNetGetEthernetLinkStatus(XNCALLER_SYSAPP);
+		if ((items & HUD_ST_DISK) && (s_diskMB < 0 || (now - s_lastDisk) >= 30000)) {
+			s_lastDisk = now;
+			char root[24];
+			_snprintf(root, sizeof(root) - 1, "%s\\", g_studioDrive);   // the working drive: "HDD:\"
+			root[sizeof(root) - 1] = 0;
+			ULARGE_INTEGER freeBytes;
+			s_diskMB = GetDiskFreeSpaceExA(root, &freeBytes, NULL, NULL) ? (int)(freeBytes.QuadPart >> 20) : -1;
+		}
+	}
 	if ((now - s_lastFps) >= 1000) {
 		const LONG frames = InterlockedExchange(&g_hudFrames, 0);
-		char line[sizeof(g_hudStats)];
-		int n = _snprintf(line, sizeof(line) - 1, "FPS %d", (int)(frames * 1000 / (LONG)(now - s_lastFps)));
-		if (s_cpu > 0 && n > 0) _snprintf(line + n, sizeof(line) - 1 - n, "   CPU %dC   GPU %dC", s_cpu, s_gpu);
-		line[sizeof(line) - 1] = '\0';
-		memcpy(g_hudStats, line, sizeof(line));
+		HudStatsValues v;
+		v.fps = (int)(frames * 1000 / (LONG)(now - s_lastFps));
+		v.cpuC = s_cpu; v.gpuC = s_gpu;
+		SYSTEMTIME t;
+		GetLocalTime(&t);
+		v.hour = t.wHour; v.minute = t.wMinute;
+		v.keyboards = v.mice = v.pads = 0;
+		for (int i = 0; i < 4; i++) {
+			const Controller& c = connectedControllers[i];
+			if (!c.controllerDriver || c.isExtraKeyboardIf) continue;
+			if (c.isKeyboard) v.keyboards++;
+			else if (c.isMouse) v.mice++;
+			else v.pads++;
+		}
+		v.diskFreeMB = (items & HUD_ST_DISK) ? s_diskMB : -1;
+		v.memFreeMB = (items & HUD_ST_MEM) ? s_memMB : -1;
+		v.link = (items & HUD_ST_NET) ? s_link : -1;
+		// Bytes moved since the last line, per second; the counters wrap, so only differences.
+		static DWORD s_rx = 0, s_tx = 0;
+		const DWORD rx = (DWORD)g_netRx, tx = (DWORD)g_netTx, ms = now - s_lastFps;
+		v.rxBps = g_netHooked && ms ? (int)((unsigned __int64)(rx - s_rx) * 1000 / ms) : -1;
+		v.txBps = g_netHooked && ms ? (int)((unsigned __int64)(tx - s_tx) * 1000 / ms) : -1;
+		s_rx = rx; s_tx = tx;
+		char parts[HUD_ST_MAX][HUD_ST_CHARS];
+		const int n = HudStatsItems(v, items, fr, parts);
+		const int next = g_hudStatSet ^ 1;
+		g_hudStatCount[next] = HudStatsLines(parts, n, g_hudStatsVertical, g_hudStatLines[next]);
+		MemoryBarrier();
+		g_hudStatSet = next;
 		s_lastFps = now;
 	}
 
@@ -6159,6 +7157,7 @@ unsigned int __stdcall MappingManagerThreadProc(void* param){
 		// open" logs stopped at the last 30 s flush, so they could not tell a
 		// frozen console from a Studio that hung while the plugin lived on.
 		LogOverlayProbe(g_lastTitleId);
+		LogOverlayGpu();
 		if (g_overlayProbe && g_hudEnabled) UpdateHudLines();
 		RecordHotkey();
 		if (g_overlayProbe && g_hudEnabled) RecordToast();
@@ -6531,6 +7530,8 @@ unsigned int __stdcall MappingManagerThreadProc(void* param){
 				dc.reportProtocolRequested ? ", SET_PROTOCOL(report) sent" : "");
 		}
 
+		XPadPollTick();   // original Xbox controllers (2026-11-28)
+		ReportPollTick();  // problem report (2026-11-30)
 		MarkPollPhase(2);
 		DWORD currentTitleId = XamGetCurrentTitleId();
 		// BUG REEL corrige (2026-08-08, signale par l'utilisateur : la souris
@@ -6896,6 +7897,7 @@ unsigned int __stdcall MappingManagerThreadProc(void* param){
 					FileLog("Overlay settings reloaded after the Studio: enabled=%d keys=%d info=%d secs=%u hotkey=%02x",
 						(int)g_hudEnabled, (int)g_hudShowKeys, (int)g_hudShowInfo, (unsigned int)g_hudInfoSecs, (unsigned int)g_hudHotkey);
 				}
+				if (!present && g_studioActive) LoadPlayersMode();   // the Players block of the Studio
 				g_studioActive = present;
 				if (present) SaveBuiltInPadMappings();
 			}
@@ -6933,9 +7935,9 @@ unsigned int __stdcall MappingManagerThreadProc(void* param){
 						s_ovTime = ovTime; s_ovSize = ovSize; s_ovKnown = true;
 						if (ovChanged) {
 							LoadOverlayLook();
-							FileLog("Overlay settings changed - reloaded: enabled=%d keys=%d pad=%d stats=%d hotkey=%02x draw_mode=%u",
+							FileLog("Overlay settings changed - reloaded: enabled=%d keys=%d pad=%d stats=%d hotkey=%02x draw_mode=%u stats_items=%02x vertical=%d corner=%d",
 								(int)g_hudEnabled, (int)g_hudShowKeys, (int)g_hudShowPad, (int)g_hudShowStats, (unsigned int)g_hudHotkey,
-								(unsigned int)g_hudDrawMode);
+								(unsigned int)g_hudDrawMode, g_hudStatsItems, (int)g_hudStatsVertical, g_hudStatsCorner);
 						}
 					}
 				}
@@ -7048,34 +8050,12 @@ unsigned int __stdcall MappingManagerThreadProc(void* param){
 
 			if (firstKeyboard != -1 || firstMouse != -1 || AnyUsbPad()) {
 				uint8_t keyRaw = AnyKeyboardKeyCode();
-				uint8_t mouseRaw = (firstMouse != -1) ? connectedControllers[firstMouse].lastMouseButtonIdx : 0xFF;
+				int32_t mouseDX, mouseDY, wheelDelta;
+				int mouseButtonsMask;
+				uint8_t mouseRaw;
+				DrainStudioMice(mouseDX, mouseDY, wheelDelta, mouseButtonsMask, mouseRaw);   // every mouse, see DrainStudioMice
 				int keyCode = (keyRaw == 0xFF) ? -1 : (int)keyRaw;
 				int mouseButton = (mouseRaw == 0xFF) ? -1 : (int)mouseRaw;
-
-				// Cursor motion + full button mask for application.xex's mouse
-				// cursor (2026-08-01, see Controller::cursorAccumX and
-				// PROJECT_NOTES.md "Jalon 4"). Drained here (own accumulator,
-				// doesn't touch mouseAccumX/Y - those stay reserved for the
-				// right-stick emulation in XInputdReadStateHook). mouseButtons
-				// is the raw bitmask (bit0=left/bit1=right/bit2=middle...), 0
-				// when no mouse is connected (0 is already the correct "no
-				// button held" value, unlike keyCode/mouseButton above which
-				// need a -1 sentinel since 0 is a real HID code).
-				int32_t mouseDX = 0, mouseDY = 0;
-				int mouseButtonsMask = 0;
-				int32_t wheelDelta = 0;
-				if (firstMouse != -1) {
-					// Lecture + remise a zero atomiques (voir WriteInputStateSnapshot).
-					mouseDX = (int32_t)InterlockedExchange((volatile LONG*)&connectedControllers[firstMouse].cursorAccumX, 0);
-					mouseDY = (int32_t)InterlockedExchange((volatile LONG*)&connectedControllers[firstMouse].cursorAccumY, 0);
-					mouseButtonsMask = connectedControllers[firstMouse].lastMouseButtonsMask;
-
-					// Molette pour le defilement UI d'application.xex
-					// (2026-08-09, voir Controller::uiWheelAccum) - meme
-					// schema drain-puis-remise-a-zero que mouseDX/mouseDY
-					// juste au-dessus.
-					wheelDelta = (int32_t)InterlockedExchange((volatile LONG*)&connectedControllers[firstMouse].uiWheelAccum, 0);
-				}
 
 				// Octets bruts du dernier rapport souris, en hexadecimal.
 				// Indispensables a l'assistant de calibration : c'est en
@@ -7100,13 +8080,15 @@ unsigned int __stdcall MappingManagerThreadProc(void* param){
 					rawHex[sizeof(rawHex) - 1] = '\0';
 				}
 
-				char devs[80];
+				char devs[160];
 				FormatConnectedDevices(devs, sizeof(devs));
-				char json[512];
+				char xBtn[48];
+				FormatXboxPadButtons(xBtn, sizeof(xBtn));
+				char json[768];
 				int len = _snprintf(json, sizeof(json),
-					"{ \"keyCode\": %d, \"mouseButton\": %d, \"mouseDX\": %ld, \"mouseDY\": %ld, \"mouseButtons\": %d, \"wheelDelta\": %ld, \"rawLen\": %d, \"raw\": \"%hs\", \"rawSeq\": %lu, \"tick\": %lu, \"devs\": \"%hs\", \"padBtn\": \"0x%04lx\" }",
+					"{ \"keyCode\": %d, \"mouseButton\": %d, \"mouseDX\": %ld, \"mouseDY\": %ld, \"mouseButtons\": %d, \"wheelDelta\": %ld, \"rawLen\": %d, \"raw\": \"%hs\", \"rawSeq\": %lu, \"tick\": %lu, \"devs\": \"%hs\", \"padBtn\": \"0x%04lx\", \"xBtn\": \"%hs\" }",
 					keyCode, mouseButton, (long)mouseDX, (long)mouseDY, mouseButtonsMask, (long)wheelDelta,
-					(int)g_rawMouseLen, rawHex, (unsigned long)g_rawMouseSeq, GetTickCount(), devs, (unsigned long)g_padButtonsHeld);
+					(int)g_rawMouseLen, rawHex, (unsigned long)g_rawMouseSeq, GetTickCount(), devs, (unsigned long)g_padButtonsHeld, xBtn);
 #if EN_FIX_INPUT_STATE_ONLY_WITH_STUDIO
 				// AUDIT I1 : ecriture seulement si la Studio est presente (ou si
 				// aucune Studio recente ne s'est jamais signalee - repli).
@@ -7118,6 +8100,7 @@ unsigned int __stdcall MappingManagerThreadProc(void* param){
 #else
 				const bool writeInputState = true;
 #endif
+				if (len > 0 && len < (int)sizeof(json)) PublishLiveInput(json, len);
 				if (len > 0 && writeInputState && !g_studioDriveIsOwnLink) {
 					char statePath[128];
 					StudioPath(statePath, sizeof(statePath), "input_state.json");
@@ -7164,6 +8147,10 @@ unsigned int __stdcall MappingManagerThreadProc(void* param){
 								effective.mouseSensitivity, effective.invertMouseY, effective.deadzone,
 								effective.sensitivityCurveType, effective.sensitivityCurveExponent,
 								nullptr, effective.antiDeadzone, -2, effective.antiDeadzoneY, effective.smoothingMs);
+							if (ok && effective.gimxOn)   // F9 keeps the game's GIMX values too (1.4.2)
+								ok = SetMouseProfileGimx(vid, pid, g_lastTitleId, GIMX_MODE_ON, effective.gimxDeadZone,
+								                         effective.gimxMultX, effective.gimxMultY, effective.gimxExponent,
+								                         effective.gimxFilter, effective.gimxBuffer);
 							ok = ok && SaveMappingsToStudioConfig();
 							if (ok) RememberOwnJsonWrite();
 							RebindControllerMaps();
@@ -7171,7 +8158,7 @@ unsigned int __stdcall MappingManagerThreadProc(void* param){
 								// F9 vient d'enregistrer les reglages en jeu en cours.
 								g_liveTitle = 0;
 								MemoryBarrier();
-								g_liveSens = 0; g_liveDz = -1; g_liveAdz = -1; g_liveAdzY = -1; g_liveSm = -1;
+								g_liveSens = 0; g_liveDz = -1; g_liveAdz = -1; g_liveAdzY = -1; g_liveSm = -1; g_liveGimxOn = false;
 								g_liveDirty = false;
 							}
 
@@ -7301,7 +8288,7 @@ unsigned int __stdcall MappingManagerThreadProc(void* param){
 							if (g_liveTitle != 0 && g_liveTitle != g_lastTitleId) {
 								g_liveTitle = 0;
 								MemoryBarrier();
-								g_liveSens = 0; g_liveDz = -1; g_liveAdz = -1; g_liveAdzY = -1; g_liveSm = -1;
+								g_liveSens = 0; g_liveDz = -1; g_liveAdz = -1; g_liveAdzY = -1; g_liveSm = -1; g_liveGimxOn = false;
 								g_liveDirty = false;
 							}
 							EffectiveMouseSettings cur = ResolveEffectiveMouseSettings(connectedControllers[firstMouse].map, g_lastTitleId);
@@ -7311,7 +8298,28 @@ unsigned int __stdcall MappingManagerThreadProc(void* param){
 							// Vertical "identique a l'horizontal" : il le reste tant qu'on ne
 							// touche pas F3/F4 (approximation : valeurs egales = suit l'horizontal).
 							const bool yFollows = (g_liveAdzY < 0) && (adzY == adz) &&
-								keyCode != LIVE_KEY_ADZY_DOWN && keyCode != LIVE_KEY_ADZY_UP;
+								(cur.gimxOn || (keyCode != LIVE_KEY_ADZY_DOWN && keyCode != LIVE_KEY_ADZY_UP));
+							// GIMX game (1.4.2): F5/F6 speed, F3/F4 vertical speed, F10/F11 dead zone,
+							// F7/F8 exponent, F1/F2 filter. The classic values stay as they are.
+							float gdz = cur.gimxDeadZone, gmx = cur.gimxMultX, gmy = cur.gimxMultY,
+							      gex = cur.gimxExponent, gfi = cur.gimxFilter;
+							if (cur.gimxOn) {
+								if (keyCode == LIVE_KEY_SENS_DOWN) { gmx *= 0.95f; gmy *= 0.95f; g_liveLastKind = 10; }
+								if (keyCode == LIVE_KEY_SENS_UP)   { gmx *= 1.05f; gmy *= 1.05f; g_liveLastKind = 10; }
+								if (keyCode == LIVE_KEY_ADZY_DOWN) { gmy *= 0.95f;               g_liveLastKind = 10; }
+								if (keyCode == LIVE_KEY_ADZY_UP)   { gmy *= 1.05f;               g_liveLastKind = 10; }
+								if (keyCode == LIVE_KEY_DZ_DOWN)   { gdz -= 1.0f;                g_liveLastKind = 11; }
+								if (keyCode == LIVE_KEY_DZ_UP)     { gdz += 1.0f;                g_liveLastKind = 11; }
+								if (keyCode == LIVE_KEY_ADZ_DOWN)  { gex -= 0.05f;               g_liveLastKind = 12; }
+								if (keyCode == LIVE_KEY_ADZ_UP)    { gex += 0.05f;               g_liveLastKind = 12; }
+								if (keyCode == LIVE_KEY_SM_DOWN)   { gfi -= 0.05f;               g_liveLastKind = 13; }
+								if (keyCode == LIVE_KEY_SM_UP)     { gfi += 0.05f;               g_liveLastKind = 13; }
+								if (gmx < 0.1f) gmx = 0.1f;     if (gmx > 20.0f) gmx = 20.0f;
+								if (gmy < 0.1f) gmy = 0.1f;     if (gmy > 20.0f) gmy = 20.0f;
+								if (gdz < 0.0f) gdz = 0.0f;     if (gdz > 127.0f) gdz = 127.0f;
+								if (gex < 0.1f) gex = 0.1f;     if (gex > 3.0f) gex = 3.0f;
+								if (gfi < 0.0f) gfi = 0.0f;     if (gfi > 0.95f) gfi = 0.95f;
+							} else {
 							if (keyCode == LIVE_KEY_SENS_DOWN) { sens -= 500; g_liveLastKind = 0; }
 							if (keyCode == LIVE_KEY_SENS_UP)   { sens += 500; g_liveLastKind = 0; }
 							if (keyCode == LIVE_KEY_ADZ_DOWN)  { adz -= 500;  g_liveLastKind = 2; }
@@ -7322,12 +8330,18 @@ unsigned int __stdcall MappingManagerThreadProc(void* param){
 							if (keyCode == LIVE_KEY_ADZY_UP)   { adzY += 500; g_liveLastKind = 3; }
 							if (keyCode == LIVE_KEY_SM_DOWN)   { sm -= 5;     g_liveLastKind = 4; }
 							if (keyCode == LIVE_KEY_SM_UP)     { sm += 5;     g_liveLastKind = 4; }
+							}
 							if (adzY < 0) adzY = 0;         if (adzY > 12000) adzY = 12000;
 							if (sm < 0) sm = 0;             if (sm > 100) sm = 100;
 							if (sens < 1000) sens = 1000;   if (sens > 30000) sens = 30000;
 							if (adz < 0) adz = 0;           if (adz > 12000) adz = 12000;
 							if (dz < 0) dz = 0;             if (dz > 10000) dz = 10000;
 							g_liveSens = sens; g_liveDz = dz; g_liveAdz = adz; g_liveAdzY = yFollows ? -1 : adzY; g_liveSm = sm;
+							if (cur.gimxOn) {
+								g_liveGimxDz = gdz; g_liveGimxMultX = gmx; g_liveGimxMultY = gmy;
+								g_liveGimxExp = gex; g_liveGimxFilter = gfi;
+								g_liveGimxOn = true;
+							}
 							MemoryBarrier();
 							g_liveTitle = g_lastTitleId;     // en dernier : active les surcharges
 							g_liveVid = connectedControllers[firstMouse].vendorId;
@@ -7341,6 +8355,22 @@ unsigned int __stdcall MappingManagerThreadProc(void* param){
 					// Une seule notification, quand on arrete d'appuyer.
 					if (g_liveNotifyPending && !isLiveKey && (liveNow - g_liveLastChangeMs) >= LIVE_NOTIFY_AFTER_MS) {
 						g_liveNotifyPending = false;
+						wchar_t msg[128];
+						if (g_liveLastKind >= 10) {   // GIMX values (1.4.2), hundredths in the log
+							FileLog("In-game GIMX tuning %08x: dz=%d multX=%d multY=%d exponent=%d filter=%d (x100 except dz)",
+								(unsigned int)g_liveTitle, (int)g_liveGimxDz, (int)(g_liveGimxMultX * 100.0f + 0.5f),
+								(int)(g_liveGimxMultY * 100.0f + 0.5f), (int)(g_liveGimxExp * 100.0f + 0.5f),
+								(int)(g_liveGimxFilter * 100.0f + 0.5f));
+							FlushLogBuffer();
+							if (g_liveLastKind == 10)
+								swprintf(msg, 128, WTr(STR_LIVE_GIMX_SPEED_FMT), (double)g_liveGimxMultX, (double)g_liveGimxMultY);
+							else if (g_liveLastKind == 11)
+								swprintf(msg, 128, WTr(STR_LIVE_GIMX_DZ_FMT), (int)g_liveGimxDz);
+							else if (g_liveLastKind == 12)
+								swprintf(msg, 128, WTr(STR_LIVE_GIMX_EXP_FMT), (double)g_liveGimxExp);
+							else
+								swprintf(msg, 128, WTr(STR_LIVE_GIMX_FILTER_FMT), (int)(g_liveGimxFilter * 100.0f + 0.5f));
+						} else {
 						const int vals[5] = { (int)g_liveSens, (int)g_liveDz, (int)g_liveAdz, (int)g_liveAdzY, (int)g_liveSm };
 						const NotifyStrId ids[5] = { STR_LIVE_SENS_FMT, STR_LIVE_DZ_FMT, STR_LIVE_ADZ_FMT, STR_LIVE_ADZY_FMT, STR_LIVE_SMOOTH_FMT };
 						const int kind = (g_liveLastKind >= 0 && g_liveLastKind < 5) ? g_liveLastKind : 0;
@@ -7349,8 +8379,8 @@ unsigned int __stdcall MappingManagerThreadProc(void* param){
 						FileLog("In-game tuning %08x: sens=%d dz=%d adz=%d adzY=%d smoothing=%d", (unsigned int)g_liveTitle,
 							(int)g_liveSens, (int)g_liveDz, (int)g_liveAdz, (int)g_liveAdzY, (int)g_liveSm);
 						FlushLogBuffer();   // disque AVANT XNotifyUI, meme precaution qu'ailleurs
-						wchar_t msg[128];
 						swprintf(msg, 128, WTr(sid), v);
+						}
 						XNotifyUI(XNOTIFYUI_CUSTOM, msg);
 					}
 
@@ -7372,6 +8402,9 @@ unsigned int __stdcall MappingManagerThreadProc(void* param){
 								s2, base.invertMouseY, dz2,
 								base.sensitivityCurveType, base.sensitivityCurveExponent,
 								nullptr, adz2, -2, adzY2, sm2);
+							if (ok && g_liveGimxOn)   // GIMX values tuned with the F keys (1.4.2)
+								ok = SetMouseProfileGimx(g_liveVid, g_livePid, tid, GIMX_MODE_ON, g_liveGimxDz, g_liveGimxMultX,
+								                         g_liveGimxMultY, g_liveGimxExp, g_liveGimxFilter, base.gimxBuffer);
 							ok = ok && SaveMappingsToStudioConfig();
 							if (ok) RememberOwnJsonWrite();
 							RebindControllerMaps();
@@ -7382,7 +8415,7 @@ unsigned int __stdcall MappingManagerThreadProc(void* param){
 								// Le profil contient maintenant ces valeurs : plus besoin de surcharge.
 								g_liveTitle = 0;
 								MemoryBarrier();
-								g_liveSens = 0; g_liveDz = -1; g_liveAdz = -1; g_liveAdzY = -1; g_liveSm = -1;
+								g_liveSens = 0; g_liveDz = -1; g_liveAdz = -1; g_liveAdzY = -1; g_liveSm = -1; g_liveGimxOn = false;
 							} else {
 								// Les surcharges restent actives pour la session ; on n'insiste pas.
 								XNotifyUI(XNOTIFYUI_CUSTOM, (PWCHAR)WTr(STR_PROFILE_SAVE_FAILED));
@@ -7441,7 +8474,8 @@ unsigned int __stdcall MappingManagerThreadProc(void* param){
 					if (hasReal) {
 						if (g_quickBindState == QUICKBIND_IDLE) {
 							bool comboHeld = (real.wButtons & XINPUT_GAMEPAD_BACK) &&
-									(real.wButtons & XINPUT_GAMEPAD_START);
+									(real.wButtons & XINPUT_GAMEPAD_START) &&
+									!(real.wButtons & XINPUT_GAMEPAD_LEFT_SHOULDER);   // + LB = safety exit
 							if (comboHeld) {
 								if (g_quickBindArmHoldTicks == 0)
 									FileLog("Quick bind: BACK + START held on slot %d (hold ~1.5 s)", (int)realUserIndex);
@@ -7527,7 +8561,7 @@ unsigned int __stdcall MappingManagerThreadProc(void* param){
 						} else if (mouseEdge && firstMouse != -1) {
 							uint16_t vid = connectedControllers[firstMouse].vendorId;
 							uint16_t pid = connectedControllers[firstMouse].productId;
-							ok = SetProfileButtonOverride(vid, pid, g_lastTitleId, (uint8_t)mouseButton, target.field);
+							ok = SetProfileButtonOverride(vid, pid, g_lastTitleId, MouseBitToIdx((uint8_t)mouseButton), target.field);
 						} else if (wheelEdge && firstMouse != -1) {
 							// idx 3 = molette avant, idx 4 = molette arriere -
 							// meme convention reservee que l'ecran "Reglages
@@ -9159,10 +10193,14 @@ NTSTATUS XInputdReadStateHook(DWORD dwDeviceContext, PDWORD pdwPacketNumber, PXI
 					mouseCtrl = &connectedControllers[i];
 				Controller& k = connectedControllers[i];
 				const HidDeviceMapping* km = k.map;
-				if (km && km->macroCount && !k.isMouse && !k.isKeyboard) {
+				if (km && !k.isMouse && !k.isKeyboard) {
+					// Same list as the USB report (macroHeld bit m = list entry m).
+					uint8_t n = 0;
+					const HidButtonMacro* ml = IsGameTitle(g_lastTitleId) ? ResolveEffectiveMacros(km, g_lastTitleId, &n) : nullptr;
+					if (ml != k.macroList) { memset(k.macroPlay, 0, sizeof(k.macroPlay)); k.macroList = ml; }
 					const DWORD now = GetTickCount();
-					for (uint8_t m = 0; m < km->macroCount && m < MAX_MACROS; m++)
-						ApplyMacroMask(&b, MacroAdvance(km->macros[m], k.macroPlay[m], now, (k.currentState.macroHeld >> m) & 1));
+					for (uint8_t m = 0; ml && m < n && m < MAX_MACROS; m++)
+						ApplyMacroMask(&b, MacroAdvance(ml[m], k.macroPlay[m], now, (k.currentState.macroHeld >> m) & 1));
 				}
 			}
 		}
@@ -9191,7 +10229,7 @@ NTSTATUS XInputdReadStateHook(DWORD dwDeviceContext, PDWORD pdwPacketNumber, PXI
 		// game stops reading the pad, this slot works normally again.
 		// Separate players: the keyboard / mouse took player 1 from the pad, so
 		// this slot plays that pad instead (g_displacedPad) - a swap, not a merge.
-		if (!g_mergeInternalRead && kbmSlot && c->userIndex != 0 &&
+		if (!g_mergeInternalRead && (kbmSlot || dwDeviceContext == g_player1TakerCtx) && c->userIndex != 0 &&
 			g_mergeDeliveredTick != 0 && (GetTickCount() - g_mergeDeliveredTick) < 500) {
 			if (g_playersSeparate) {
 				static XINPUT_GAMEPAD s_lastShown;
@@ -9576,12 +10614,16 @@ NTSTATUS XInputdReadStateHook(DWORD dwDeviceContext, PDWORD pdwPacketNumber, PXI
 			if (aimSens < 1) aimSens = 1;
 			int hooked = 0;
 #if EN_CAMERA_LEARN
+			// A game set to GIMX in its profile (1.4.2) keeps the mouse on the stick: a learned
+			// camera must not take the horizontal axis (HB 2026-11-19, Rogue Warrior: left/right
+			// dead, then a crash, with an old camera line sent back by the Windows Studio).
+			const bool aimAllowed = !g_directAimOff && !effective.gimxOn;
 			if (!g_learnInject) {
 				if (g_learnTestActive)
 					hooked = MouseHookLearned(g_lastTitleId, rawDx, rawDy, effective.mouseSensitivity, effective.invertMouseY);
-				if (hooked == 0 && !g_directAimOff && MouseHookCod(g_lastTitleId, aimDx, aimDy, aimSens, effective.invertMouseY))
+				if (hooked == 0 && aimAllowed && MouseHookCod(g_lastTitleId, aimDx, aimDy, aimSens, effective.invertMouseY))
 					hooked = 1;
-				if (hooked == 0 && !g_directAimOff)
+				if (hooked == 0 && aimAllowed)
 					hooked = MouseHookLearned(g_lastTitleId, aimDx, aimDy, aimSens, effective.invertMouseY);
 			}
 #else
@@ -9594,6 +10636,9 @@ NTSTATUS XInputdReadStateHook(DWORD dwDeviceContext, PDWORD pdwPacketNumber, PXI
 			} else if (hooked == 2) {          // learned camera without pitch: vertical stays on the stick
 				dx = 0;
 				mouseCtrl->carryX = 0;
+			} else if (hooked == 3) {          // vertical only (v4 line): horizontal stays on the stick
+				dy = 0;
+				mouseCtrl->carryY = 0;
 			}
 			// GIMX method (1.4.2, docs/PLAN_1.4.2_GIMX.md): computed from the raw motion, before
 			// the old chain smooths it; written over the stick at the end of that chain.
@@ -9909,6 +10954,9 @@ NTSTATUS XInputdReadStateHook(DWORD dwDeviceContext, PDWORD pdwPacketNumber, PXI
 	}
 	// Real controller (or any device that is not ours).
 	NTSTATUS realStatus = XInputdReadStateDetour.GetOriginal<decltype(&XInputdReadStateHook)>()(dwDeviceContext, pdwPacketNumber, pInputData, unk);
+	// Original controller: remap, turbo, macros, safety exit (2026-11-28), before
+	// the merge / camera code below, which then sees what the player meant.
+	if (realStatus == 0 && pInputData) XPadOnRead(dwDeviceContext, pdwPacketNumber, pInputData);
 #if EN_CAMERA_LEARN
 	// Camera search (v1.2.1 v3, 2026-10-07): the stick is ALSO injected into
 	// the real controller. If the keyboard/mouse ended up as player 2 (pad
@@ -9944,6 +10992,14 @@ NTSTATUS XInputdReadStateHook(DWORD dwDeviceContext, PDWORD pdwPacketNumber, PXI
 				if (k.controllerDriver && (k.isMouse || k.isKeyboard) &&
 					k.deviceContext >= 0x10000005 && k.userIndex != 0) { v = &k; break; }
 			}
+			// No keyboard / mouse: a USB pad on another slot takes player 1 the same way
+			// (HB's priority, research R3).
+			for (int i = 0; !v && i < (int)(sizeof(connectedControllers) / sizeof(Controller)); i++) {
+				Controller& k = connectedControllers[i];
+				if (k.controllerDriver && !k.isMouse && !k.isKeyboard &&
+					k.deviceContext >= 0x10000005 && k.userIndex != 0 && k.userIndex != 0xFF) v = &k;
+			}
+			g_player1TakerCtx = v ? v->deviceContext : 0;
 			if (v) {
 				XINPUT_GAMEPAD virt;
 				memset(&virt, 0, sizeof(virt));

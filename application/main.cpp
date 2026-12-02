@@ -40,12 +40,16 @@
 #include "image_data_manette.h"
 #include "image_data_souris.h"
 #include "image_data_qrcode.h"
+#include "image_data_preview.h"   // default In-game display preview picture (2026-12-01)
 #include "ui_mapping.h" // ECRAN PARTAGE avec la previsualisation - voir preview/LISEZ-MOI.md
 #include "ui_glossy.h"     // page Clavier & souris "glossy" (2026-09-24)
 #include "overlay_preview.h"   // apercu de l'affichage en jeu (page Affichage en jeu)
 #include "glossy_assets.h" // ses textures PNG embarquees
 #include "aurora_library.h" // noms exacts + pochettes des jeux (page Profils de jeux)
 #include "plugin_diag.h"    // plugin not running: cause read from launch.ini
+#include "problem_report.h" // problem report page (2026-11-30)
+#include "report_send.h"    // its HTTP send
+#include "live_input_read.h" // mouse / keyboard from the plugin's memory (2026-11-30)
 #include "camera_file.h"
 #include <algorithm>
 
@@ -377,6 +381,9 @@ static int g_mouseBtnMiddleSel = 0;
 // configurable, au prix de perdre ce raccourci une fois assignee.
 static int g_mouseWheelForwardSel = 0;
 static int g_mouseWheelBackwardSel = 0;
+// Side buttons (1.4.2): buttonMap idx 5 / 6 (idx 3 / 4 stay the wheel).
+static int g_mouseSideFrontSel = 0;
+static int g_mouseSideBackSel = 0;
 
 static bool MouseButtonTargetGetter(void*, int idx, const char** out_text) {
     if (idx < 0 || idx >= kMouseButtonTargetCount)
@@ -405,13 +412,13 @@ static int FindMouseButtonTargetIndex(uint8_t ButtonsReport::* field) {
 // 3/4 (voir PROJECT_NOTES.md, section molette du 2026-08-03).
 static bool SaveMouseButtonBindings() {
     std::vector<MouseButtonBinding> bindings;
-    const int sel[5] = {
+    const int sel[7] = {
         g_mouseBtnLeftSel, g_mouseBtnRightSel, g_mouseBtnMiddleSel,
-        g_mouseWheelForwardSel, g_mouseWheelBackwardSel
+        g_mouseWheelForwardSel, g_mouseWheelBackwardSel, g_mouseSideFrontSel, g_mouseSideBackSel
     };
     // idx 3 et 4 sont la convention reservee "molette avant / arriere" -
-    // voir FindWheelOverride dans X360Remap/main.cpp.
-    for (uint8_t i = 0; i < 5; i++) {
+    // voir FindWheelOverride dans X360Remap/main.cpp. 5 et 6 = boutons lateraux (1.4.2).
+    for (uint8_t i = 0; i < 7; i++) {
         if (sel[i] < 0 || sel[i] >= kMouseButtonTargetCount) continue;
         if (!kMouseButtonTargets[sel[i]].fieldName) continue;   // "Par defaut"
         MouseButtonBinding b;
@@ -466,6 +473,8 @@ static void LoadMouseSettingsOnce() {
     g_mouseBtnMiddleSel = 0;
     g_mouseWheelForwardSel = 0;
     g_mouseWheelBackwardSel = 0;
+    g_mouseSideFrontSel = 0;
+    g_mouseSideBackSel = 0;
 
     LoadMappingsFromFile("HDD:\\X360RemapStudio\\X360Remap.json");
     HidDeviceMapping* m = FindMapping(g_selectedMouseVid, g_selectedMousePid);
@@ -488,6 +497,8 @@ static void LoadMouseSettingsOnce() {
             else if (e.idx == 2) g_mouseBtnMiddleSel = FindMouseButtonTargetIndex(e.field);
             else if (e.idx == 3) g_mouseWheelForwardSel = FindMouseButtonTargetIndex(e.field);
             else if (e.idx == 4) g_mouseWheelBackwardSel = FindMouseButtonTargetIndex(e.field);
+            else if (e.idx == 5) g_mouseSideFrontSel = FindMouseButtonTargetIndex(e.field);
+            else if (e.idx == 6) g_mouseSideBackSel = FindMouseButtonTargetIndex(e.field);
         }
     }
 }
@@ -543,6 +554,10 @@ static int g_profileSmoothing = 0;
 static bool g_profileInvertY = false;
 static int g_profileCurveTypeIdx = 0; // 0 = Lineaire, 1 = Exponentielle
 static float g_profileCurveExponent = 1.5f;
+// GIMX method of the edited game (1.4.2), see GimxEditorValues.
+static int g_profileGimxMode = 0, g_profileGimxBuffer = 2;
+static float g_profileGimxDz = 20.0f, g_profileGimxMultX = 4.0f, g_profileGimxMultY = 4.0f,
+             g_profileGimxExp = 0.85f, g_profileGimxFilter = 0.5f;
 
 static void RefreshProfiles() {
     g_profiles = ListMouseProfiles(g_selectedMouseVid, g_selectedMousePid);
@@ -620,6 +635,8 @@ static void LoadProfileIntoEditor(const MouseProfileInfo& p) {
     } else {
         g_profileCurveTypeIdx = 0;
     }
+    GimxEditorValues(&p, &g_profileGimxMode, &g_profileGimxDz, &g_profileGimxMultX, &g_profileGimxMultY,
+                     &g_profileGimxExp, &g_profileGimxFilter, &g_profileGimxBuffer);
 }
 
 static void ResetProfileEditorForNew() {
@@ -634,6 +651,8 @@ static void ResetProfileEditorForNew() {
     g_profileSmoothing = g_mouseSmoothing;
     g_profileCurveTypeIdx = 0;
     g_profileCurveExponent = 1.5f;
+    GimxEditorValues(nullptr, &g_profileGimxMode, &g_profileGimxDz, &g_profileGimxMultX, &g_profileGimxMultY,
+                     &g_profileGimxExp, &g_profileGimxFilter, &g_profileGimxBuffer);
 }
 
 // Page HID Keyboard/Keypad (0x07) - memes codes que X360Remap/mapping.h et
@@ -807,6 +826,18 @@ static void UpdateWizardModel(UiMappingModel& m) {
 // (utilise par le wizard sequentiel) remplace tout le keyMap - normal pour
 // lui puisqu'il reconstruit les 21 boutons a chaque session, mais destructeur
 // ici ou un seul bouton doit changer.
+// A captured key waits here until the user confirms (2026-12-01, HB: nothing must change
+// without the user knowing; same question as the pad page).
+static bool           g_bindAsk = false;
+static HidKeyMapEntry g_bindEntry;
+static char           g_bindAction[64] = "";
+
+static void ApplyPendingBind() {
+    const bool ok = ApplyKeyboardMappingEntry(g_selectedKeyboardVid, g_selectedKeyboardPid, g_bindEntry);
+    AppLog(ok ? "Manual binding: key assigned (action=%d)" : "FAILED manual binding (action=%d)", (int)g_bindEntry.action);
+    XexUtils::Xam::XNotify(ok ? "Touche assignee" : "ECHEC assignation touche");
+}
+
 static void UpdateManualAssignModel(UiMappingModel& m) {
     m.manualMode = g_manualMode;
 
@@ -840,6 +871,7 @@ static void UpdateManualAssignModel(UiMappingModel& m) {
 
     std::string prompt, message;
     g_manualSession->Tick(code, &prompt, &message);
+    if (!prompt.empty()) { _snprintf(g_bindAction, sizeof(g_bindAction) - 1, "%s", prompt.c_str()); g_bindAction[sizeof(g_bindAction) - 1] = 0; }
 
     m.manualCaptureIndex = g_manualCaptureIndex;
     m.manualNoKeyboard   = !snap.valid;
@@ -869,17 +901,13 @@ static void UpdateManualAssignModel(UiMappingModel& m) {
         // passe par XNotify, comme tous les autres enregistrements de cet
         // ecran (reglages souris, boutons souris...), pas par un ecran a
         // fermer explicitement - reglages manuels doit rester rapide.
+        // 2026-12-01: no longer saved here - the user confirms first (g_bindAsk).
         const std::vector<AssistantResult>& results = g_manualSession->Results();
-        bool ok = false;
         if (!results.empty()) {
-            HidKeyMapEntry entry;
-            entry.code   = static_cast<uint8_t>(results[0].code);
-            entry.action = results[0].action;
-            ok = ApplyKeyboardMappingEntry(g_selectedKeyboardVid, g_selectedKeyboardPid, entry);
-            AppLog(ok ? "Manual binding: key assigned (action=%d)" : "FAILED manual binding (action=%d)",
-                   (int)entry.action);
+            g_bindEntry.code   = static_cast<uint8_t>(results[0].code);
+            g_bindEntry.action = results[0].action;
+            g_bindAsk = true;
         }
-        XexUtils::Xam::XNotify(ok ? "Touche assignee" : "ECHEC assignation touche");
         delete g_manualSession;
         g_manualSession = nullptr;
         g_manualCaptureIndex = -1;
@@ -1380,6 +1408,9 @@ static void DrawProfilesTab() {
 // fournit deja wButtons/PressedButtons debounces et ThumbLeftX/Y normalises
 // en [-1,+1] avec deadzone appliquee - plus besoin de refaire cette logique
 // a la main comme dans la toute premiere version de ce fichier.
+// Buttons of every pad this frame, after the stick-as-D-pad step (2026-11-30: B quits).
+static WORD g_navButtons = 0;
+
 static void UpdateGamepadNavigation(ImGuiIO& io) {
     XexUtils::Input::Gamepad* pad = XexUtils::Input::GetInput(0);
 
@@ -1427,6 +1458,19 @@ static void UpdateGamepadNavigation(ImGuiIO& io) {
     if (lx >  0.5f) b |= XINPUT_GAMEPAD_DPAD_RIGHT;
     if (ly >  0.5f) b |= XINPUT_GAMEPAD_DPAD_UP;
     if (ly < -0.5f) b |= XINPUT_GAMEPAD_DPAD_DOWN;
+    // A capture is running (pad page, or a key on the keyboard & mouse page): that press is
+    // the remap, it must not also move the focus, click or change page (2026-12-01, HB).
+    // Frozen until every button is up, so the held press does not click "Confirm" next.
+    {
+        static bool s_holdNav = false;
+        const bool capturing = UiGlossyPadCapturing() || g_manualSession != nullptr;
+        if (capturing) s_holdNav = true;
+        if (s_holdNav) {
+            if (!capturing && b == 0) s_holdNav = false;
+            b = 0;
+        }
+    }
+    g_navButtons = b;
 
     io.NavInputs[ImGuiNavInput_Activate]  = (b & XINPUT_GAMEPAD_A) ? 1.0f : 0.0f;
     io.NavInputs[ImGuiNavInput_Cancel]    = (b & XINPUT_GAMEPAD_B) ? 1.0f : 0.0f;
@@ -1953,7 +1997,7 @@ static void DrawHowItWorksTab() {
 // Version affichee sur la page Soutenir. A incrementer a chaque release
 // publiee - c'est aussi ce que l'utilisateur lira pour savoir s'il doit
 // mettre a jour.
-static const char* kAppVersion = "1.4.1-pre";
+static const char* kAppVersion = "1.4.2-pre";
 
 // Une "carte" de la page Soutenir : titre d'intention, sous-titre, et la
 // valeur concrete (email/URL) protegee par son hash. Voir DrawSupportTab
@@ -2636,17 +2680,33 @@ static void KeepPluggedOnly(std::vector<int>& indices, char type, uint16_t selVi
 // USB controllers ('c' in the plugin's devs list, 2026-11-03): one pill each in
 // the device bar, and a page of their own (DrawPadGlossy). g_padView = the
 // controller shown (index in the pad list), -1 = the keyboard & mouse page.
+// Original Xbox 360 controllers ('x', 2026-11-28) come first, then USB pads.
+#define PADS_MAX 8
 static int      g_padView = -1;
 static int      s_padCount = 0;
-static uint16_t s_padVid[4], s_padPid[4];
-static char     s_padIdText[4][12];
-static char     s_padName[4][48];
-static UiDeviceEntry s_padEntries[4];
+static uint16_t s_padVid[PADS_MAX], s_padPid[PADS_MAX];
+static char     s_padIdText[PADS_MAX][24];
+static char     s_padName[PADS_MAX][48];
+static UiDeviceEntry s_padEntries[PADS_MAX];
 
 static void CollectPads() {
     s_padCount = 0;
     if (g_lastSnapshot.valid && g_lastSnapshot.hasDevs) {
-        for (int i = 0; i < g_lastSnapshot.devCount && s_padCount < 4; i++) {
+        for (int i = 0; i < g_lastSnapshot.devCount && s_padCount < PADS_MAX; i++) {
+            if (g_lastSnapshot.devType[i] != 'x' || !IsXboxPadId(g_lastSnapshot.devVid[i], g_lastSnapshot.devPid[i])) continue;
+            const int n = s_padCount++;
+            s_padVid[n] = g_lastSnapshot.devVid[i];
+            s_padPid[n] = g_lastSnapshot.devPid[i];
+            _snprintf(s_padIdText[n], sizeof(s_padIdText[n]) - 1, "%s", Tr(STR_PAD_TAG_ORIG));
+            s_padIdText[n][sizeof(s_padIdText[n]) - 1] = '\0';
+            _snprintf(s_padName[n], sizeof(s_padName[n]) - 1, Tr(STR_PAD_XBOX_FMT), (int)(s_padPid[n] - XBOX_PAD_PID_BASE) + 1);
+            s_padName[n][sizeof(s_padName[n]) - 1] = '\0';
+            s_padEntries[n].name = s_padName[n];
+            s_padEntries[n].id = s_padIdText[n];
+            s_padEntries[n].active = true;
+            s_padEntries[n].xbox = IsXboxPadId(s_padVid[n], s_padPid[n]);
+        }
+        for (int i = 0; i < g_lastSnapshot.devCount && s_padCount < PADS_MAX; i++) {
             if (g_lastSnapshot.devType[i] != 'c') continue;
             const int n = s_padCount++;
             s_padVid[n] = g_lastSnapshot.devVid[i];
@@ -2664,10 +2724,11 @@ static void CollectPads() {
             s_padEntries[n].name = s_padName[n];
             s_padEntries[n].id = s_padIdText[n];
             s_padEntries[n].active = true;
+            s_padEntries[n].xbox = IsXboxPadId(s_padVid[n], s_padPid[n]);
         }
     }
     // Same name twice (two identical pads): number them in devs order.
-    int rankOf[4], sameOf[4];
+    int rankOf[PADS_MAX], sameOf[PADS_MAX];
     for (int a = 0; a < s_padCount; a++) {
         rankOf[a] = sameOf[a] = 0;
         for (int b = 0; b < s_padCount; b++)
@@ -2744,19 +2805,47 @@ static std::vector<std::string> ListSubdirs(const std::string& dir) {
 static bool IsAuroraRoot(const std::string& dir) {
     return FileExistsA((dir + "\\Data\\Databases\\content.db").c_str());
 }
+// launch.ini where DashLaunch reads it (2026-11-30): the root of a USB stick comes
+// BEFORE the hard drive (forum guides, not the official readme), then the hard drive.
+// Our own links to the sticks, in this title only, like "hdd:" above.
+static bool ReadLaunchIni(std::string& text, std::string& where) {
+    static bool s_linked = false;
+    if (!s_linked) {
+        s_linked = true;
+        XexUtils::Fs::MountPath("x360rusb0:", "\\Device\\Mass0\\");
+        XexUtils::Fs::MountPath("x360rusb1:", "\\Device\\Mass1\\");
+        XexUtils::Fs::MountPath("x360rusb2:", "\\Device\\Mass2\\");
+    }
+    const char* inis[] = { "x360rusb0:\\launch.ini", "x360rusb1:\\launch.ini", "x360rusb2:\\launch.ini",
+                           "HDD:\\launch.ini", "HDD:\\DashLaunch\\launch.ini" };
+    for (size_t i = 0; i < sizeof(inis) / sizeof(inis[0]); i++) {
+        std::vector<unsigned char> raw;
+        if (ReadWholeFile(inis[i], raw) && !raw.empty()) { text.assign(raw.begin(), raw.end()); where = inis[i]; return true; }
+    }
+    return false;
+}
+
+// File name of the plugin as DashLaunch loads it (its module name), for
+// ReadLiveInputJson: the X360Remap line of launch.ini, else the usual name.
+static std::string LivePluginName() {
+    std::string ini, where;
+    if (ReadLaunchIni(ini, where)) {
+        const PluginDiagResult r = DiagnoseLaunchIni(&ini, PdFileExists);
+        const std::string::size_type cut = r.pluginPath.find_last_of("\\/:");
+        const std::string base = cut == std::string::npos ? r.pluginPath : r.pluginPath.substr(cut + 1);
+        if (!base.empty()) return base;
+    }
+    return "X360Remap.xex";
+}
+
 static bool FindAuroraRoot(std::string& root) {
     // 1) Le plus direct (idee HB) : le tableau de bord que DashLaunch lance,
     //    lu dans son launch.ini. Verifie ensuite comme les autres candidats.
     {
-        const char* inis[] = { "HDD:\\launch.ini", "HDD:\\DashLaunch\\launch.ini" };
-        for (size_t i = 0; i < sizeof(inis) / sizeof(inis[0]); i++) {
-            std::vector<unsigned char> raw;
-            std::string dir;
-            if (ReadWholeFile(inis[i], raw) && !raw.empty() &&
-                DashboardDirFromLaunchIni(std::string(raw.begin(), raw.end()), dir)) {
-                if (IsAuroraRoot(dir)) { root = dir; AppLog("Aurora found via %s", inis[i]); return true; }
-                AppLog("%s: dashboard %s (no Data\\Databases\\content.db)", inis[i], dir.c_str());
-            }
+        std::string ini, where, dir;
+        if (ReadLaunchIni(ini, where) && DashboardDirFromLaunchIni(ini, dir)) {
+            if (IsAuroraRoot(dir)) { root = dir; AppLog("Aurora found via %s", where.c_str()); return true; }
+            AppLog("%s: dashboard %s (no Data\\Databases\\content.db)", where.c_str(), dir.c_str());
         }
     }
     // 2) Repli : chemins connus, puis deux niveaux de dossiers.
@@ -2864,20 +2953,124 @@ static IDirect3DTexture9* LoadCover(const std::string& path, int maxW, int maxH,
 }
 
 // USB controller page (2026-11-03): reads / saves the pad's entry in X360Remap.json.
+// Controller page saves (2026-11-28): the buttons with the device's macros, and the
+// macros shown for the chosen game (pm.gameTitle 0 = the device's own).
+static PadMacro s_devMacros[PAD_MACROS_MAX_CFG];
+static int      s_devMacroCount = 0;
+static bool     s_keepGameOnReload = false;
+static const char* kPlayersMergedPath = "HDD:\\X360RemapStudio\\players_merged.txt";
+static const char* kPadTutorialPath = "HDD:\\X360RemapStudio\\pad_tutorial_seen.txt";
+
+// Problem report (2026-11-30): the plugin wrote the first problem line of a session to
+// X360Remap_report_pending.txt; at start the Studio shows the report page instead of the
+// normal page. "Send" writes X360Remap_report.txt, then POSTs it (report_send.cpp).
+static const char* kReportPendingPath = "HDD:\\X360RemapStudio\\X360Remap_report_pending.txt";
+static const char* kReportNeverPath   = "HDD:\\X360RemapStudio\\report_never.txt";
+static const char* kReportOutPath     = "HDD:\\X360RemapStudio\\X360Remap_report.txt";
+static int s_reportState = -1;   // -1 not checked yet, 0 hidden, 1 shown
+static std::string s_reportLine;
+static bool s_reportManual = false;   // opened with "Send a report" (2026-12-01): no pending file
+
+static bool ReportPageWanted() {
+    if (s_reportState >= 0) return s_reportState == 1;
+    s_reportState = 0;
+    std::vector<unsigned char> raw;
+    if (GetFileAttributesA(kReportNeverPath) == INVALID_FILE_ATTRIBUTES && ReadWholeFile(kReportPendingPath, raw) && !raw.empty()) {
+        s_reportLine = PrTrimEol(std::string(raw.begin(), raw.end()));
+        s_reportState = 1;
+        AppLog("Studio: problem report pending - page shown (%s)", s_reportLine.c_str());
+    }
+    return s_reportState == 1;
+}
+
+static std::string ReadText(const char* path) {
+    std::vector<unsigned char> raw;
+    ReadWholeFile(path, raw);
+    return std::string(raw.begin(), raw.end());
+}
+
+static void DrawReportPage(float screenW, float screenH) {
+    const int c = DrawUiGlossyReport(s_reportLine.c_str(), screenW, screenH);
+    if (c == 0) return;
+    s_reportState = 0;
+    if (c == 1) {
+        const std::string cur = ReadText("HDD:\\X360RemapStudio\\X360Remap_plugin.log");
+        const std::string prev = ReadText("HDD:\\X360RemapStudio\\X360Remap_plugin_previous.log");
+        const std::string report = BuildProblemReport(s_reportLine, PrPickLog(s_reportLine, cur, prev), kAppVersion, 80);
+        std::ofstream f(kReportOutPath, std::ios::binary | std::ios::trunc);
+        bool ok = f.is_open();
+        if (ok) { f.write(report.data(), (std::streamsize)report.size()); ok = f.good(); f.close(); }
+        std::string why;
+        const bool sent = SendProblemReport(report, why);
+        if (sent && !s_reportManual) DeleteFileA(kReportPendingPath);   // kept when not sent: the page comes back next time
+        AppLog("Studio: problem report %s, %s (%u bytes) %s", ok ? "saved" : "NOT saved", sent ? "sent" : "NOT sent",
+               (unsigned int)report.size(), why.c_str());
+        XexUtils::Xam::XNotify(sent ? "Rapport envoye, merci !" :
+                               "Envoi impossible (pas de reseau ?) - rapport garde, la page reviendra");
+    } else if (c == 3 && !s_reportManual) {
+        std::ofstream f(kReportNeverPath, std::ios::binary | std::ios::trunc);
+        DeleteFileA(kReportPendingPath);
+        AppLog("Studio: problem report - never ask again%s", f.is_open() ? "" : " (NOT saved)");
+    } else {
+        AppLog("Studio: problem report - later");
+    }
+    s_reportManual = false;
+}
+
+static void SavePadButtonsNow(const GlossyPadModel& pm, uint16_t vid, uint16_t pid) {
+    static PadMacro macros[PAD_MACROS_MAX_CFG];
+    for (int i = 0; i < pm.macroCount; i++) {
+        macros[i].btn = pm.macros[i].btn;
+        macros[i].stepCount = pm.macros[i].stepCount;
+        macros[i].repeat = pm.macros[i].repeat;
+        for (int s = 0; s < pm.macros[i].stepCount; s++) { macros[i].steps[s].mask = pm.macros[i].steps[s].mask; macros[i].steps[s].ms = pm.macros[i].steps[s].ms; }
+    }
+    bool ok;
+    if (pm.gameTitle == 0) {
+        ok = ApplyPadButtons(vid, pid, pm.btnIdx, macros, pm.macroCount);
+        s_devMacroCount = pm.macroCount;
+        for (int i = 0; i < pm.macroCount; i++) s_devMacros[i] = macros[i];
+    } else {
+        ok = ApplyPadButtons(vid, pid, pm.btnIdx, s_devMacros, s_devMacroCount) &&
+             ApplyPadMacrosForGame(vid, pid, pm.gameTitle, macros, pm.macroCount);
+    }
+    AppLog("Studio: pad %04X:%04X buttons %s (game %08X)", vid, pid, ok ? "saved" : "NOT saved", (unsigned int)pm.gameTitle);
+    XexUtils::Xam::XNotify(ok ? "Manette enregistree" : "ECHEC - manette non enregistree");
+}
+
 static void DrawPadGlossy(int& activeTab, float screenW, float screenH) {
     static GlossyPadModel pm;
     static int s_loadedFor = -2;
+    static uint16_t s_loadedVid = 0, s_loadedPid = 0;   // the pad pm belongs to (list indexes move)
     static double s_saveButtonsAt = -1.0, s_saveStickAt = -1.0;
     const double now = ImGui::GetTime();
     CollectPads();
     if (g_padView < 0) return;   // the pad went away this frame; the main page draws next frame
+    // Another pad at this place (a wireless controller turned off and the list moved, or
+    // another pick): what is pending belongs to the pad loaded before, saved there first.
+    const bool otherPad = s_loadedFor < 0 || s_padVid[g_padView] != s_loadedVid || s_padPid[g_padView] != s_loadedPid;
+    if (otherPad && s_loadedFor >= 0) {
+        if (s_saveButtonsAt > 0.0) { s_saveButtonsAt = -1.0; SavePadButtonsNow(pm, s_loadedVid, s_loadedPid); }
+        if (s_saveStickAt > 0.0)   { s_saveStickAt = -1.0; ApplyPadStick(s_loadedVid, s_loadedPid, pm.invertRY, pm.deadzone); }
+    }
 
     // The plugin writes a built-in pad's entry within ~2 s of the Studio starting:
     // until it exists, re-read every second (a save before that would drop it).
     static double s_lastLoad = 0.0;
-    if (s_loadedFor != g_padView || (!(pm.hasEntry && pm.hasAxes) && now - s_lastLoad > 1.0)) {
+    const bool isXbox = IsXboxPadId(s_padVid[g_padView], s_padPid[g_padView]);
+    if (otherPad && !s_keepGameOnReload) { pm.gameTitle = 0; pm.gameLabel = 0; }
+    s_keepGameOnReload = false;
+    if (otherPad || (!isXbox && !(pm.hasEntry && pm.hasAxes) && now - s_lastLoad > 1.0)) {
         static PadConfig pc;   // 8 KB: not on the stack
         ReadPadConfig(s_padVid[g_padView], s_padPid[g_padView], pc);
+        // The device's own macros, kept for the buttons save while a game is shown.
+        s_devMacroCount = pc.macroCount;
+        for (int i = 0; i < pc.macroCount; i++) s_devMacros[i] = pc.macros[i];
+        if (pm.gameTitle != 0) {
+            int n = 0;
+            ReadPadMacrosForGame(s_padVid[g_padView], s_padPid[g_padView], pm.gameTitle, pc.macros, &n);
+            pc.macroCount = n;
+        }
         pm.hasEntry = pc.hasEntry; pm.hasAxes = pc.hasAxes;
         for (int i = 0; i < PAD_CELLS; i++) pm.btnIdx[i] = pc.btnIdx[i];
         pm.invertRY = pc.invertRY;
@@ -2886,41 +3079,94 @@ static void DrawPadGlossy(int& activeTab, float screenW, float screenH) {
         for (int i = 0; i < pc.macroCount; i++) {
             pm.macros[i].btn = pc.macros[i].btn;
             pm.macros[i].stepCount = pc.macros[i].stepCount;
+            pm.macros[i].repeat = pc.macros[i].repeat;
             for (int s = 0; s < pc.macros[i].stepCount; s++) { pm.macros[i].steps[s].mask = pc.macros[i].steps[s].mask; pm.macros[i].steps[s].ms = pc.macros[i].steps[s].ms; }
         }
         pm.captureCell = -1; pm.wizard = false;
-        if (s_loadedFor != g_padView) { pm.editMacro = -1; pm.recording = pm.testing = pm.capTrigger = false; }
+        if (otherPad) {
+            pm.editMacro = -1; pm.recording = pm.testing = pm.capTrigger = false;
+            pm.playersMerged = GetFileAttributesA(kPlayersMergedPath) != INVALID_FILE_ATTRIBUTES ? 1 : 0;
+            static bool s_firstTimeShown = false;   // once per Studio run, until "Got it"
+            if (isXbox && !s_firstTimeShown && GetFileAttributesA(kPadTutorialPath) == INVALID_FILE_ATTRIBUTES) {
+                s_firstTimeShown = true;
+                pm.showFirstTime = true;
+            }
+        }
         s_loadedFor = g_padView;
+        s_loadedVid = s_padVid[g_padView]; s_loadedPid = s_padPid[g_padView];
         s_lastLoad = now;
     }
     pm.pads = s_padEntries; pm.padCount = s_padCount; pm.sel = g_padView;
     pm.hasKeyboard = pm.hasMouse = true;   // both pills lead back to the main page
     pm.pluginAlive = g_lastSnapshot.valid || g_pluginAliveCheck;
     pm.appVersion = kAppVersion;
-    pm.hasLive = g_lastSnapshot.hasPadBtn;
-    pm.liveMask = g_lastSnapshot.hasPadBtn ? g_lastSnapshot.padBtn : 0;
+    pm.isXbox = isXbox;
+    pm.xboxSlot = isXbox ? (int)(s_padPid[g_padView] - XBOX_PAD_PID_BASE) : 0;
+    if (isXbox) {   // raw cells of that controller (the plugin leaves it unmapped while the Studio runs)
+        pm.hasLive = g_lastSnapshot.hasXBtn;
+        pm.liveMask = g_lastSnapshot.hasXBtn ? g_lastSnapshot.xBtn[pm.xboxSlot & 3] : 0;
+    } else {
+        pm.hasLive = g_lastSnapshot.hasPadBtn;
+        pm.liveMask = g_lastSnapshot.hasPadBtn ? g_lastSnapshot.padBtn : 0;
+    }
 
     DrawUiGlossyPad(pm, activeTab, screenW, screenH);
 
     // Saves are grouped 1 s after the last change (one write per burst).
     if (pm.reqSaveButtons) { pm.reqSaveButtons = false; s_saveButtonsAt = now; }
     if (pm.reqSaveStick)   { pm.reqSaveStick = false;   s_saveStickAt = now; }
+    // A game change saves what is pending first, then shows that game's macros.
+    if (pm.reqGameNext) {
+        pm.reqGameNext = false;
+        if (s_saveButtonsAt > 0.0) { s_saveButtonsAt = -1.0; SavePadButtonsNow(pm, s_loadedVid, s_loadedPid); }
+        LoadKnownTitlesOnce();
+        int at = -1;
+        for (int i = 0; i < (int)g_knownTitleIds.size(); i++) if (g_knownTitleIds[i] == pm.gameTitle) at = i;
+        const int next = at + 1;
+        if (pm.gameTitle == 0 && !g_knownTitleIds.empty()) pm.gameTitle = g_knownTitleIds[0];
+        else pm.gameTitle = (next > 0 && next < (int)g_knownTitleIds.size()) ? g_knownTitleIds[next] : 0;
+        static char s_gameLabel[48];
+        if (pm.gameTitle) {
+            const char* nm = FindKnownGameName(pm.gameTitle);
+            if (nm[0]) _snprintf(s_gameLabel, sizeof(s_gameLabel) - 1, "%s", nm);
+            else _snprintf(s_gameLabel, sizeof(s_gameLabel) - 1, "%08X", (unsigned int)pm.gameTitle);
+            s_gameLabel[sizeof(s_gameLabel) - 1] = '\0';
+            pm.gameLabel = s_gameLabel;
+        } else {
+            pm.gameLabel = 0;
+        }
+        const uint32_t keep = pm.gameTitle;
+        const char* keepLabel = pm.gameLabel;
+        s_loadedFor = -2;   // re-read on the next frame, for that game
+        pm.gameTitle = keep; pm.gameLabel = keepLabel;
+        s_keepGameOnReload = true;
+    }
     if (s_saveButtonsAt > 0.0 && now - s_saveButtonsAt > 1.0) {
         s_saveButtonsAt = -1.0;
-        static PadMacro macros[PAD_MACROS_MAX_CFG];
-        for (int i = 0; i < pm.macroCount; i++) {
-            macros[i].btn = pm.macros[i].btn;
-            macros[i].stepCount = pm.macros[i].stepCount;
-            for (int s = 0; s < pm.macros[i].stepCount; s++) { macros[i].steps[s].mask = pm.macros[i].steps[s].mask; macros[i].steps[s].ms = pm.macros[i].steps[s].ms; }
+        SavePadButtonsNow(pm, s_loadedVid, s_loadedPid);
+    }
+    if (pm.reqPlayersMerged) {   // players_merged.txt: the plugin reads it when the Studio closes
+        const bool merge = pm.reqPlayersMerged == 1;
+        pm.reqPlayersMerged = 0;
+        bool ok;
+        if (merge) {
+            std::ofstream f(kPlayersMergedPath, std::ios::binary | std::ios::trunc);
+            ok = f.is_open();
+        } else {
+            ok = DeleteFileA(kPlayersMergedPath) != 0 || GetFileAttributesA(kPlayersMergedPath) == INVALID_FILE_ATTRIBUTES;
         }
-        const bool ok = ApplyPadButtons(s_padVid[g_padView], s_padPid[g_padView], pm.btnIdx, macros, pm.macroCount);
-        AppLog("Studio: pad %04X:%04X buttons %s", s_padVid[g_padView], s_padPid[g_padView], ok ? "saved" : "NOT saved");
-        XexUtils::Xam::XNotify(ok ? "Manette enregistree" : "ECHEC - manette non enregistree");
+        if (ok) pm.playersMerged = merge ? 1 : 0;
+        AppLog("Studio: players %s %s", merge ? "merged" : "separate", ok ? "saved" : "NOT saved");
+    }
+    if (pm.reqFirstTimeSeen) {
+        pm.reqFirstTimeSeen = false;
+        std::ofstream f(kPadTutorialPath, std::ios::binary | std::ios::trunc);
+        AppLog("Studio: controller first-time screen seen%s", f.is_open() ? "" : " (NOT saved)");
     }
     if (s_saveStickAt > 0.0 && now - s_saveStickAt > 1.0) {
         s_saveStickAt = -1.0;
-        const bool ok = ApplyPadStick(s_padVid[g_padView], s_padPid[g_padView], pm.invertRY, pm.deadzone);
-        AppLog("Studio: pad %04X:%04X stick %s", s_padVid[g_padView], s_padPid[g_padView], ok ? "saved" : "NOT saved");
+        const bool ok = ApplyPadStick(s_loadedVid, s_loadedPid, pm.invertRY, pm.deadzone);
+        AppLog("Studio: pad %04X:%04X stick %s", s_loadedVid, s_loadedPid, ok ? "saved" : "NOT saved");
         XexUtils::Xam::XNotify(ok ? "Manette enregistree" : "ECHEC - manette non enregistree");
     }
     if (pm.reqOpenPad >= 0) { g_padView = pm.reqOpenPad; pm.reqOpenPad = -1; }
@@ -2949,6 +3195,7 @@ static void RefreshOverlayPreview(const OverlaySettings& s) {
     }
     D3DLOCKED_RECT rect;
     if (!s_ovTex || s_ovTex->LockRect(0, &rect, NULL, 0) != D3D_OK) return;
+    OverlayPreviewSetFrench(GetLanguage() == LANG_FR);
     OverlayPreviewRender(s, (uint8_t*)rect.pBits, (int)rect.Pitch, PackPreviewTexel);
     s_ovTex->UnlockRect(0);
     s_ovShown = s;
@@ -2966,10 +3213,12 @@ static void DrawOverlayGlossy(int& activeTab, float screenW, float screenH) {
         OverlayLoad(kPath, s_set);
         om.s = &s_set;
         s_loaded = true;
-        // Optional game capture for the preview (a PNG, 16:9); without it the page draws a plain scene.
+        // Game picture behind the preview: overlay_preview.png in the folder if the user put one
+        // there, else the built-in one (HB, 2026-12-01: a fresh install showed only the plain scene).
         static IDirect3DTexture9* s_prev = nullptr;
         int pw = 0, ph = 0;
-        if (g_device && LoadTextureFromFile(g_device, "HDD:\\X360RemapStudio\\overlay_preview.png", &s_prev, &pw, &ph))
+        if (g_device && (LoadTextureFromFile(g_device, "HDD:\\X360RemapStudio\\overlay_preview.png", &s_prev, &pw, &ph) ||
+                         LoadTextureFromMemory(g_device, kImagePreview, kImagePreview_size, &s_prev, &pw, &ph)))
             om.previewTex = (ImTextureID)s_prev;
     }
     RefreshOverlayPreview(s_set);
@@ -3044,6 +3293,9 @@ static void DrawGamesGlossy(int& activeTab, float screenW, float screenH) {
     gm.invertY = &g_profileInvertY;
     gm.curveType = &g_profileCurveTypeIdx;
     gm.curveExp = &g_profileCurveExponent;
+    gm.gimxMode = &g_profileGimxMode;   gm.gimxDz = &g_profileGimxDz;
+    gm.gimxMultX = &g_profileGimxMultX; gm.gimxMultY = &g_profileGimxMultY;
+    gm.gimxExp = &g_profileGimxExp;     gm.gimxFilter = &g_profileGimxFilter; gm.gimxBuffer = &g_profileGimxBuffer;
     if (gm.selected >= gm.gameCount) gm.selected = -1;
     const bool sel = gm.selected >= 0;
     gm.bigCover = (sel && g_bigTid == s_view[gm.selected].titleId) ? (ImTextureID)g_bigCover : 0;
@@ -3147,6 +3399,10 @@ static void DrawGamesGlossy(int& activeTab, float screenW, float screenH) {
         bool ok = ApplyMouseProfile(g_selectedMouseVid, g_selectedMousePid, e.tid,
             g_profileSensitivity, g_profileInvertY, g_profileDeadzone, curveType, g_profileCurveExponent, name,
             g_profileAntiDeadzone, g_profileStickLayout, g_profileAntiDeadzoneY, g_profileSmoothing);
+        if (ok && g_profileGimxMode != GIMX_MODE_INHERIT)
+            ok = ApplyMouseProfileGimx(g_selectedMouseVid, g_selectedMousePid, e.tid, g_profileGimxMode, g_profileGimxDz,
+                                       g_profileGimxMultX, g_profileGimxMultY, g_profileGimxExp, g_profileGimxFilter,
+                                       g_profileGimxBuffer);
         AppLog(ok ? "Profile %08X saved (%s)" : "FAILED to save profile %08X (%s)", (unsigned)e.tid, name);
         // Pas de notification a chaque curseur relache (enregistrement
         // automatique) : un retour discret dans le panneau suffit.
@@ -3196,7 +3452,9 @@ static void DrawMappingTab() {
         if (g_lastSnapshot.valid && g_lastSnapshot.hasDevs && nowMs - s_lastAutoRefresh > 10000) {
             bool unknown = false;
             for (int i = 0; i < g_lastSnapshot.devCount && !unknown; i++) {
-                bool found = g_lastSnapshot.devType[i] == 'c';   // pads are not in known_devices.txt
+                // Pads (USB 'c', original Xbox 'x') are not in known_devices.txt: with 'x' missing
+                // here the list was reread every 10 s (HB, 2026-12-01).
+                bool found = g_lastSnapshot.devType[i] == 'c' || g_lastSnapshot.devType[i] == 'x';
                 for (size_t k = 0; k < g_knownDevices.size() && !found; k++)
                     found = g_knownDevices[k].vid == g_lastSnapshot.devVid[i] && g_knownDevices[k].pid == g_lastSnapshot.devPid[i];
                     // (type check for combo receivers reverted 2026-10-30 with the auto-pick, bisect)
@@ -3357,6 +3615,8 @@ static void DrawMappingTab() {
     s_model.btnMiddle     = &g_mouseBtnMiddleSel;
     s_model.wheelForward  = &g_mouseWheelForwardSel;
     s_model.wheelBackward = &g_mouseWheelBackwardSel;
+    s_model.sideFront = &g_mouseSideFrontSel;
+    s_model.sideBack = &g_mouseSideBackSel;
     s_model.buttonTargetBadge = kMouseButtonTargetBadge;
     s_model.appVersion        = kAppVersion;
     {
@@ -3684,6 +3944,8 @@ void __cdecl main() {
             "\\Device\\BuiltInMuSb0\\",     // stockage interne Slim 4 Go (non verifie)
             "\\Device\\Flash\\",            // autre nom possible du stockage interne (non verifie)
             "\\Device\\Mass0\\",            // cle USB (confirme : MountUsb)
+            "\\Device\\Mass1\\",            // 2nd / 3rd USB stick, like the plugin (2026-11-30)
+            "\\Device\\Mass2\\",
         };
         const int kFallbackCount = (int)(sizeof(kFallbackDevices) / sizeof(kFallbackDevices[0]));
 
@@ -4028,6 +4290,7 @@ void __cdecl main() {
             }
         }
         UiGlossySetTextures(g_glossySkinTex);
+        UiGlossySetQuitButton(true);   // 2026-11-30: leave without a keyboard
         AppLog("App: glossy - %d/%d textures loaded, page %s", ok, (int)GA_COUNT,
                (EN_GLOSSY_UI && ok == GA_COUNT) ? "glossy active" : "classic");
     }
@@ -4056,7 +4319,21 @@ void __cdecl main() {
             static DWORD    s_lastValidReadMs = 0;
             static DWORD    s_lastTickChangeMs = 0;
             static uint32_t s_seenTick = 0;
-            InputStateSnapshot fresh = ReadInputState();
+            // The plugin's memory first: works on every drive, no disk write (2026-11-30,
+            // tester Kasara: with the plugin's folder on its own X360R: link the file is
+            // never written). The file stays for older plugins.
+            InputStateSnapshot fresh;
+            {
+                static std::string s_pluginName;
+                if (s_pluginName.empty()) s_pluginName = LivePluginName();
+                std::string json, found;
+                if (ReadLiveInputJson(s_pluginName.c_str(), json, found)) {
+                    if (!found.empty()) AppLog("Studio input: from the plugin's memory (%s)", found.c_str());
+                    fresh = ParseInputState(json);
+                } else {
+                    fresh = ReadInputState();
+                }
+            }
             // A file that no longer changes is NOT a live plugin (2026-10-23,
             // HB with the plugin removed from launch.ini: "Plugin active" and a
             // green mouse, from the input_state.json left by the last session).
@@ -4110,10 +4387,31 @@ void __cdecl main() {
         // curseur. g_lastSnapshot.wheelDelta est deja le delta accumule
         // depuis la derniere lecture (voir input_state_reader.h), pas une
         // valeur absolue - directement utilisable tel quel.
-        io.MouseWheel = (float)g_lastSnapshot.wheelDelta;
-
-        UpdateGamepadNavigation(io);
-        UpdateMouseCursor(io, g_lastSnapshot, (float)pp.BackBufferWidth, (float)pp.BackBufferHeight);
+        // Guide (system UI) open: the Studio must not act behind it (2026-11-30, HB: with
+        // the Guide open the cursor still moved and menus opened). The mouse comes from
+        // the plugin, not XInput, so the system does not stop it for us.
+        {
+            static HANDLE s_listener = XNotifyCreateListener(XNOTIFY_SYSTEM);
+            static bool s_sysUi = false;
+            DWORD id = 0;
+            ULONG_PTR param = 0;
+            while (s_listener && XNotifyGetNext(s_listener, 0, &id, &param))
+                if (id == XN_SYS_UI) { s_sysUi = param != 0; AppLog("Studio: Guide %s", s_sysUi ? "open - input paused" : "closed"); }
+            if (s_sysUi) {
+                g_lastSnapshot.keyCode = -1;
+                g_lastSnapshot.mouseDX = g_lastSnapshot.mouseDY = 0;
+                g_lastSnapshot.wheelDelta = 0;
+                g_lastSnapshot.mouseButtonsMask = 0;
+            }
+            io.MouseWheel = (float)g_lastSnapshot.wheelDelta;
+            UpdateGamepadNavigation(io);
+            UpdateMouseCursor(io, g_lastSnapshot, (float)pp.BackBufferWidth, (float)pp.BackBufferHeight);
+            if (s_sysUi) {
+                g_navButtons = 0;
+                for (int i = 0; i < ImGuiNavInput_COUNT; i++) io.NavInputs[i] = 0.0f;
+                io.MouseDown[0] = io.MouseDown[1] = io.MouseDown[2] = false;
+            }
+        }
 
         ImGui_ImplDX9_NewFrame();
         ImGui::NewFrame();
@@ -4187,6 +4485,29 @@ void __cdecl main() {
             if (s_exitArmedMs != 0 && (GetTickCount() - s_exitArmedMs) >= 2500) s_exitArmedMs = 0;
         }
 
+        // Quit the standard way (2026-11-30, HB: not everyone knows Esc x2, some only have
+        // a pad or a mouse): B on the main page, or the Quit button, asks first. B also
+        // closes an open device menu, and answers "Stay" on the question.
+        static bool s_quitAsk = false;
+        {
+            static WORD s_prevNav = 0;
+            const bool bEdge = (g_navButtons & XINPUT_GAMEPAD_B) && !(s_prevNav & XINPUT_GAMEPAD_B);
+            s_prevNav = g_navButtons;
+            const bool busy = (g_wizard != nullptr) || (g_manualSession != nullptr) || g_bindAsk || overlayActive || g_gamesRenaming || g_overlayCapturing;
+            // The cross quits at once (2026-12-01, HB): clicking it is already the choice.
+            if (UiGlossyTakeReportRequest()) {   // "Send a report" on How it works (2026-12-01, HB)
+                s_reportLine = "Report sent by the user from the Studio";
+                s_reportManual = true;
+                s_reportState = 1;
+                AppLog("Studio: problem report asked by the user");
+            }
+            if (UiGlossyTakeQuitRequest()) { AppLog("App: Quit (cross) - back to the dashboard"); g_exitToDashboard = true; running = false; }
+            else if (bEdge && g_bindAsk) { g_bindAsk = false; AppLog("Manual binding: cancelled at the question"); }
+            else if (bEdge && s_quitAsk) s_quitAsk = false;
+            else if (bEdge && UiGlossyMenuOpen()) UiGlossyCloseMenus();
+            else if (bEdge && !busy && GlossyActive() && g_activeTab == TAB_MAPPING && g_padView < 0 && !ReportPageWanted()) s_quitAsk = true;
+        }
+
         if (overlayActive && GlossyActive()) {
             // Pages glossy plein ecran (2026-09-25)
             if (g_measureActive) DrawMeasureGlossy(screenW, screenH);
@@ -4215,7 +4536,21 @@ void __cdecl main() {
             // un nouveau bug d'entree demande d'observer ce que l'appli voit
             // reellement chaque frame.
             //   DrawDebugOverlay(g_lastSnapshot);
-            if (GlossyActive() && g_activeTab == TAB_SUPPORT) {
+            if (GlossyActive() && g_bindAsk) {
+                char line[160];
+                _snprintf(line, sizeof(line) - 1, Tr(STR_BIND_CONFIRM_FMT), g_bindAction, HidKeyCodeToLabel(g_bindEntry.code));
+                line[sizeof(line) - 1] = 0;
+                const int c = DrawUiGlossyConfirm(Tr(STR_BIND_CONFIRM_T), line, Tr(STR_BIND_OK), Tr(STR_BIND_CANCEL), screenW, screenH);
+                if (c == 1) ApplyPendingBind();
+                if (c == 2) AppLog("Manual binding: cancelled at the question");
+                if (c != 0) g_bindAsk = false;
+            } else if (GlossyActive() && s_quitAsk) {
+                const int c = DrawUiGlossyConfirm(Tr(STR_QUIT_T), Tr(STR_QUIT_TEXT), Tr(STR_QUIT), Tr(STR_QUIT_STAY), screenW, screenH);
+                if (c == 1) { AppLog("App: Quit - back to the dashboard"); g_exitToDashboard = true; running = false; }
+                if (c != 0) s_quitAsk = false;
+            } else if (GlossyActive() && ReportPageWanted()) {
+                DrawReportPage(screenW, screenH);   // problem report (2026-11-30)
+            } else if (GlossyActive() && g_activeTab == TAB_SUPPORT) {
                 // Page Soutenir glossy (2026-09-25)
                 GlossySupportModel sm;
                 sm.version     = kAppVersion;
@@ -4320,13 +4655,8 @@ void __cdecl main() {
                     if (!s_ticker.empty()) AppLog("Plugin signs of life again - band hidden");
                     s_ticker.clear();
                 } else if (s_deadChecks >= 2 && s_ticker.empty()) {
-                    std::string ini;
-                    bool haveIni = false;
-                    const char* inis[] = { "HDD:\\launch.ini", "HDD:\\DashLaunch\\launch.ini" };
-                    for (size_t i = 0; i < 2 && !haveIni; i++) {
-                        std::vector<unsigned char> raw;
-                        if (ReadWholeFile(inis[i], raw) && !raw.empty()) { ini.assign(raw.begin(), raw.end()); haveIni = true; }
-                    }
+                    std::string ini, iniWhere;
+                    const bool haveIni = ReadLaunchIni(ini, iniWhere);
                     const PluginDiagResult r = DiagnoseLaunchIni(haveIni ? &ini : nullptr, PdFileExists);
                     char buf[768];
                     switch (r.diag) {

@@ -72,7 +72,10 @@ PluginDiagResult DiagnoseLaunchIni(const std::string* ini, FileExists fileExists
         const std::string lv = PdLower(val);
         const size_t slash = lv.find_last_of("\\/:");
         const std::string base = slash == std::string::npos ? lv : lv.substr(slash + 1);
-        if (base == "x360remap.xex" && r.pluginPath.empty()) r.pluginPath = val;
+        // Any name with "x360remap" (renamed with a version, 2026-11-30), but not the Studio.
+        const bool isPlugin = base.find("x360remap") != std::string::npos && base.find("studio") == std::string::npos &&
+                              base.size() > 4 && base.compare(base.size() - 4, 4, ".xex") == 0;
+        if (isPlugin && r.pluginPath.empty()) r.pluginPath = val;
         else if (lv.find("hiddriver") != std::string::npos && r.otherPath.empty()) r.otherPath = val;
     }
     if (r.pluginPath.empty()) return r;           // DIAG_NO_LINE

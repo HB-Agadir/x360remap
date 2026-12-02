@@ -234,6 +234,14 @@ HidDeviceMapping* FindMapping(uint16_t vid, uint16_t pid) {
 
 HidDeviceMapping* (*g_extraMappingLookup)(uint16_t vid, uint16_t pid) = nullptr;
 
+bool IsXboxPadId(uint16_t vid, uint16_t pid) {
+    return vid == XBOX_PAD_VID && pid >= XBOX_PAD_PID_BASE && pid < XBOX_PAD_PID_BASE + 4;
+}
+
+uint16_t XboxPadPid(int slot) {
+    return (uint16_t)(XBOX_PAD_PID_BASE + (slot >= 0 && slot < 4 ? slot : 0));
+}
+
 bool IsDynamicMapping(const HidDeviceMapping* map) {
     return map && !g_dynamicMappings.empty() && map >= &g_dynamicMappings[0] &&
            map <= &g_dynamicMappings[g_dynamicMappings.size() - 1];
@@ -346,6 +354,7 @@ uint32_t MacroAdvance(const HidButtonMacro& m, MacroPlay& p, uint32_t now, bool 
     const bool pressed = held && !p.wasHeld;
     p.wasHeld = held;
     if (p.playing && p.step >= m.stepCount) p.playing = false;   // the mapping was reloaded
+    if (p.playing && m.repeat && !held) p.playing = false;      // turbo stops on release
     if (!p.playing) {
         if (!pressed || m.stepCount == 0) return 0;
         p.playing = true; p.step = 0; p.stepStart = now; p.delivered = false;
@@ -358,7 +367,10 @@ uint32_t MacroAdvance(const HidButtonMacro& m, MacroPlay& p, uint32_t now, bool 
             return 0;
         }
         if (!p.delivered || now - p.stepStart < s.ms) { p.delivered = true; return s.mask; }
-        if (++p.step >= m.stepCount) { p.playing = false; return 0; }
+        if (++p.step >= m.stepCount) {
+            if (!(m.repeat && held)) { p.playing = false; return 0; }
+            p.step = 0;   // turbo: plays again while held
+        }
         p.stepStart = now; p.delivered = false;
     }
 }
@@ -446,6 +458,46 @@ const HidDeviceProfile* FindActiveProfile(const HidDeviceMapping* map, uint32_t 
 // ---------------------------------------------------------------------------
 void GimxReset(GimxState* s) {
     memset(s, 0, sizeof(*s));
+}
+
+// Same limits as GIMX's configuration editor; out-of-range values fall back to neutral.
+static void ClampGimx(float* dz, float* mx, float* my, float* ex, float* fi, int32_t* buf) {
+    if (*dz < 0.0f || *dz > 127.0f) *dz = 0.0f;
+    if (*ex < 0.1f || *ex > 3.0f) *ex = 1.0f;
+    if (*buf < 1 || *buf > GIMX_MAX_BUFFER) *buf = 1;
+    if (*fi < 0.0f || *fi >= 1.0f) *fi = 0.0f;
+    if (*mx == 0.0f) *mx = 1.0f;
+    if (*my == 0.0f) *my = 1.0f;
+}
+
+// "gimx" object of a device or a game profile: {"on":true,"deadZone":34,"multX":3.41,
+// "multY":5.12,"exponent":0.85,"buffer":1,"filter":0} (values as in GIMX's X360 configs).
+// Returns "on" (absent = true); missing values stay as the caller set them.
+static bool ParseGimx(const rapidjson::Value& g, float* dz, float* mx, float* my, float* ex, float* fi, int32_t* buf) {
+    if (g.HasMember("deadZone") && g["deadZone"].IsNumber()) *dz = (float)g["deadZone"].GetDouble();
+    if (g.HasMember("multX") && g["multX"].IsNumber()) *mx = (float)g["multX"].GetDouble();
+    *my = *mx;
+    if (g.HasMember("multY") && g["multY"].IsNumber()) *my = (float)g["multY"].GetDouble();
+    if (g.HasMember("exponent") && g["exponent"].IsNumber()) *ex = (float)g["exponent"].GetDouble();
+    if (g.HasMember("buffer") && g["buffer"].IsInt()) *buf = g["buffer"].GetInt();
+    if (g.HasMember("filter") && g["filter"].IsNumber()) *fi = (float)g["filter"].GetDouble();
+    ClampGimx(dz, mx, my, ex, fi, buf);
+    return !(g.HasMember("on") && g["on"].IsBool() && !g["on"].GetBool());
+}
+
+static rapidjson::Value GimxJson(bool on, float dz, float mx, float my, float ex, float fi, int32_t buf,
+                                 rapidjson::Document::AllocatorType& alloc) {
+    rapidjson::Value g(rapidjson::kObjectType);
+    g.AddMember("on", on, alloc);
+    if (on) {
+        g.AddMember("deadZone", (double)dz, alloc);
+        g.AddMember("multX", (double)mx, alloc);
+        g.AddMember("multY", (double)my, alloc);
+        g.AddMember("exponent", (double)ex, alloc);
+        g.AddMember("buffer", buf, alloc);
+        g.AddMember("filter", (double)fi, alloc);
+    }
+    return g;
 }
 
 static float GimxPow(float v, float e) { return (float)pow((double)v, (double)e); }
@@ -545,10 +597,30 @@ EffectiveMouseSettings ResolveEffectiveMouseSettings(const HidDeviceMapping* map
             out.sensitivityCurveType = static_cast<uint8_t>(profile->curveType);
             out.sensitivityCurveExponent = profile->curveExponent;
         }
+        if (profile->gimxMode == GIMX_MODE_CLASSIC) {
+            out.gimxOn = false;
+        } else if (profile->gimxMode == GIMX_MODE_ON) {
+            out.gimxOn = true;
+            out.gimxDeadZone = profile->gimxDeadZone;
+            out.gimxMultX = profile->gimxMultX;
+            out.gimxMultY = profile->gimxMultY;
+            out.gimxExponent = profile->gimxExponent;
+            out.gimxFilter = profile->gimxFilter;
+            out.gimxBuffer = profile->gimxBuffer;
+        }
     }
     // Vertical : 0 = identique a l'horizontal.
     out.antiDeadzoneY = adYRaw > 0 ? adYRaw : out.antiDeadzone;
     return out;
+}
+
+const HidButtonMacro* ResolveEffectiveMacros(const HidDeviceMapping* map, uint32_t titleId, uint8_t* outCount) {
+    *outCount = 0;
+    if (!map) return nullptr;
+    const HidDeviceProfile* profile = FindActiveProfile(map, titleId);
+    if (profile && profile->macroCount > 0) { *outCount = profile->macroCount; return profile->macros; }
+    *outCount = map->macroCount;
+    return map->macros;
 }
 
 const HidButtonMapEntry* ResolveEffectiveButtonMap(const HidDeviceMapping* map, uint32_t titleId, uint8_t* outCount) {
@@ -825,6 +897,30 @@ bool SetMouseProfile(uint16_t vid, uint16_t pid, uint32_t titleId,
     return true;
 }
 
+bool SetMouseProfileGimx(uint16_t vid, uint16_t pid, uint32_t titleId, int mode,
+                         float deadZone, float multX, float multY, float exponent,
+                         float filter, int32_t buffer) {
+    HidDeviceMapping* existing = nullptr;
+    for (std::vector<HidDeviceMapping>::iterator it = g_dynamicMappings.begin(); it != g_dynamicMappings.end(); ++it)
+        if (it->vendorId == vid && it->productId == pid) { existing = &(*it); break; }
+    if (!existing || titleId == 0) return false;
+    // Same copy-on-write as SetMouseProfile: the profile array is replaced, never edited in place.
+    std::unique_ptr<DynamicMappingData> data(new DynamicMappingData());
+    HidDeviceProfile* target = nullptr;
+    for (uint8_t i = 0; i < existing->profileCount; i++) data->profileEntries.push_back(existing->profiles[i]);
+    for (size_t i = 0; i < data->profileEntries.size(); i++)
+        if (data->profileEntries[i].titleId == titleId) { target = &data->profileEntries[i]; break; }
+    if (!target) return false;
+    ClampGimx(&deadZone, &multX, &multY, &exponent, &filter, &buffer);
+    target->gimxMode = (int8_t)(mode == GIMX_MODE_ON || mode == GIMX_MODE_CLASSIC ? mode : GIMX_MODE_INHERIT);
+    target->gimxDeadZone = deadZone; target->gimxMultX = multX; target->gimxMultY = multY;
+    target->gimxExponent = exponent; target->gimxFilter = filter; target->gimxBuffer = buffer;
+    existing->profiles = data->profileEntries.data();
+    existing->profileCount = static_cast<uint8_t>(data->profileEntries.size());
+    g_dynamicData.push_back(std::move(data));
+    return true;
+}
+
 // Trouve (en creant device+profil si besoin, meme pattern que SetMouseProfile
 // ci-dessus) le profil vise et prepare une copie de travail de son
 // buttonMap/keyMap existant - factorise entre SetProfileButtonOverride et
@@ -969,6 +1065,22 @@ bool SetProfileKeyOverride(uint16_t vid, uint16_t pid, uint32_t titleId,
     return true;
 }
 
+bool SetProfileMacros(uint16_t vid, uint16_t pid, uint32_t titleId, const HidButtonMacro* macros, uint8_t count) {
+    if (titleId == 0)
+        return false;
+    std::unique_ptr<DynamicMappingData> data;
+    HidDeviceMapping* existing = nullptr;
+    HidDeviceProfile* target = PrepareProfileOverrideTarget(vid, pid, titleId, &data, &existing);
+    std::unique_ptr<std::vector<HidButtonMacro>> owned(new std::vector<HidButtonMacro>());
+    for (uint8_t i = 0; macros && i < count && owned->size() < MAX_MACROS; i++)
+        if (macros[i].stepCount > 0) owned->push_back(macros[i]);
+    target->macros = owned->empty() ? nullptr : owned->data();
+    target->macroCount = static_cast<uint8_t>(owned->size());
+    data->profileMacroStorage.push_back(std::move(owned));
+    PublishProfileOverride(vid, pid, existing, std::move(data));
+    return true;
+}
+
 int32_t ApplySensitivityCurve(int32_t scaledValue, uint8_t curveType, float curveExponent) {
     if (curveType != CURVE_EXPONENTIAL || curveExponent <= 0.0f)
         return scaledValue;
@@ -984,6 +1096,43 @@ int32_t ApplySensitivityCurve(int32_t scaledValue, uint8_t curveType, float curv
     if (result > 32767) result = 32767;
     if (result < -32768) result = -32768;
     return result;
+}
+
+// Shared by the device's "macros" and a profile's "macros".
+static void ReadMacroArray(const rapidjson::Value& macros, std::vector<HidButtonMacro>& out) {
+    using namespace rapidjson;
+    if (!macros.IsArray()) return;
+    for (SizeType j = 0; j < macros.Size() && out.size() < MAX_MACROS; j++) {
+        const Value& mv = macros[j];
+        if (!mv.IsObject() || !mv.HasMember("idx") || !mv["idx"].IsUint()) continue;
+        HidButtonMacro mc = {};
+        mc.idx = static_cast<uint8_t>(mv["idx"].GetUint());
+        if (mv.HasMember("steps") && mv["steps"].IsArray()) {
+            const Value& steps = mv["steps"];
+            for (SizeType k = 0; k < steps.Size() && mc.stepCount < MAX_MACRO_STEPS; k++) {
+                const Value& sv = steps[k];
+                if (!sv.IsObject()) continue;
+                HidMacroStep st = {};
+                if (sv.HasMember("fields") && sv["fields"].IsArray())
+                    for (SizeType f = 0; f < sv["fields"].Size(); f++)
+                        if (sv["fields"][f].IsString()) st.mask |= MacroFieldBit(GetButtonFieldPtr(sv["fields"][f].GetString()));
+                const unsigned ms = sv.HasMember("ms") && sv["ms"].IsUint() ? sv["ms"].GetUint() : 0;
+                st.ms = static_cast<uint16_t>(ms == 0 ? 0 : ms < 16 ? 16 : ms > 5000 ? 5000 : ms);
+                mc.steps[mc.stepCount++] = st;
+            }
+        } else if (mv.HasMember("fields") && mv["fields"].IsArray()) {
+            const Value& fields = mv["fields"];
+            int n = 0;
+            for (SizeType k = 0; k < fields.Size(); k++) {
+                if (!fields[k].IsString()) continue;
+                const uint32_t bit = MacroFieldBit(GetButtonFieldPtr(fields[k].GetString()));
+                if (bit && !(mc.steps[0].mask & bit)) { mc.steps[0].mask |= bit; n++; }
+            }
+            if (n >= 2) mc.stepCount = 1;   // a single field is a plain button, not a macro
+        }
+        if (mv.HasMember("repeat") && mv["repeat"].IsBool() && mv["repeat"].GetBool()) mc.repeat = 1;
+        if (mc.stepCount > 0) out.push_back(mc);
+    }
 }
 
 bool LoadMappingsFromJson(const std::string& jsonString) {
@@ -1065,39 +1214,8 @@ bool LoadMappingsFromJson(const std::string& jsonString) {
 
         // Macros: [ { "idx": 4, "steps": [ { "fields": ["dpad_down"], "ms": 50 }, ... ] },
         //           { "idx": 5, "fields": ["a_button", "b_button"] } ]   (old form: one held combo)
-        if (entry.HasMember("macros") && entry["macros"].IsArray()) {
-            const Value& macros = entry["macros"];
-            for (SizeType j = 0; j < macros.Size() && data->macroEntries.size() < MAX_MACROS; j++) {
-                const Value& mv = macros[j];
-                if (!mv.IsObject() || !mv.HasMember("idx") || !mv["idx"].IsUint()) continue;
-                HidButtonMacro mc = {};
-                mc.idx = static_cast<uint8_t>(mv["idx"].GetUint());
-                if (mv.HasMember("steps") && mv["steps"].IsArray()) {
-                    const Value& steps = mv["steps"];
-                    for (SizeType k = 0; k < steps.Size() && mc.stepCount < MAX_MACRO_STEPS; k++) {
-                        const Value& sv = steps[k];
-                        if (!sv.IsObject()) continue;
-                        HidMacroStep st = {};
-                        if (sv.HasMember("fields") && sv["fields"].IsArray())
-                            for (SizeType f = 0; f < sv["fields"].Size(); f++)
-                                if (sv["fields"][f].IsString()) st.mask |= MacroFieldBit(GetButtonFieldPtr(sv["fields"][f].GetString()));
-                        const unsigned ms = sv.HasMember("ms") && sv["ms"].IsUint() ? sv["ms"].GetUint() : 0;
-                        st.ms = static_cast<uint16_t>(ms == 0 ? 0 : ms < 16 ? 16 : ms > 5000 ? 5000 : ms);
-                        mc.steps[mc.stepCount++] = st;
-                    }
-                } else if (mv.HasMember("fields") && mv["fields"].IsArray()) {
-                    const Value& fields = mv["fields"];
-                    int n = 0;
-                    for (SizeType k = 0; k < fields.Size(); k++) {
-                        if (!fields[k].IsString()) continue;
-                        const uint32_t bit = MacroFieldBit(GetButtonFieldPtr(fields[k].GetString()));
-                        if (bit && !(mc.steps[0].mask & bit)) { mc.steps[0].mask |= bit; n++; }
-                    }
-                    if (n >= 2) mc.stepCount = 1;   // a single field is a plain button, not a macro
-                }
-                if (mc.stepCount > 0) data->macroEntries.push_back(mc);
-            }
-        }
+        if (entry.HasMember("macros"))
+            ReadMacroArray(entry["macros"], data->macroEntries);
 
         // Parse keyboard layout: [ { "code": 26, "action": "lstick_up" }, ... ]
         // "code" is the HID usage code of the key (see HidKeyMapEntry).
@@ -1220,24 +1338,9 @@ bool LoadMappingsFromJson(const std::string& jsonString) {
         mapping.gimxOn = false;
         mapping.gimxDeadZone = 0.0f; mapping.gimxMultX = mapping.gimxMultY = 1.0f;
         mapping.gimxExponent = 1.0f; mapping.gimxFilter = 0.0f; mapping.gimxBuffer = 1;
-        if (entry.HasMember("gimx") && entry["gimx"].IsObject()) {
-            const rapidjson::Value& g = entry["gimx"];
-            mapping.gimxOn = true;
-            if (g.HasMember("deadZone") && g["deadZone"].IsNumber()) mapping.gimxDeadZone = (float)g["deadZone"].GetDouble();
-            if (g.HasMember("multX") && g["multX"].IsNumber()) mapping.gimxMultX = (float)g["multX"].GetDouble();
-            mapping.gimxMultY = mapping.gimxMultX;
-            if (g.HasMember("multY") && g["multY"].IsNumber()) mapping.gimxMultY = (float)g["multY"].GetDouble();
-            if (g.HasMember("exponent") && g["exponent"].IsNumber()) mapping.gimxExponent = (float)g["exponent"].GetDouble();
-            if (g.HasMember("buffer") && g["buffer"].IsInt()) mapping.gimxBuffer = g["buffer"].GetInt();
-            if (g.HasMember("filter") && g["filter"].IsNumber()) mapping.gimxFilter = (float)g["filter"].GetDouble();
-            // Same limits as GIMX's configuration editor.
-            if (mapping.gimxDeadZone < 0.0f || mapping.gimxDeadZone > 127.0f) mapping.gimxDeadZone = 0.0f;
-            if (mapping.gimxExponent < 0.1f || mapping.gimxExponent > 3.0f) mapping.gimxExponent = 1.0f;
-            if (mapping.gimxBuffer < 1 || mapping.gimxBuffer > GIMX_MAX_BUFFER) mapping.gimxBuffer = 1;
-            if (mapping.gimxFilter < 0.0f || mapping.gimxFilter >= 1.0f) mapping.gimxFilter = 0.0f;
-            if (mapping.gimxMultX == 0.0f) mapping.gimxMultX = 1.0f;
-            if (mapping.gimxMultY == 0.0f) mapping.gimxMultY = 1.0f;
-        }
+        if (entry.HasMember("gimx") && entry["gimx"].IsObject())
+            mapping.gimxOn = ParseGimx(entry["gimx"], &mapping.gimxDeadZone, &mapping.gimxMultX, &mapping.gimxMultY,
+                                       &mapping.gimxExponent, &mapping.gimxFilter, &mapping.gimxBuffer);
         mapping.smoothingMs = 0;
         if (entry.HasMember("smoothingMs") && entry["smoothingMs"].IsInt()) {
             const int sm = entry["smoothingMs"].GetInt();
@@ -1317,6 +1420,13 @@ bool LoadMappingsFromJson(const std::string& jsonString) {
                     const int sm = p["smoothingMs"].GetInt();
                     if (sm >= 0 && sm <= 200) profile.smoothingMs = sm;
                 }
+                profile.gimxMode = GIMX_MODE_INHERIT;
+                profile.gimxDeadZone = 0.0f; profile.gimxMultX = profile.gimxMultY = 1.0f;
+                profile.gimxExponent = 1.0f; profile.gimxFilter = 0.0f; profile.gimxBuffer = 1;
+                if (p.HasMember("gimx") && p["gimx"].IsObject())
+                    profile.gimxMode = ParseGimx(p["gimx"], &profile.gimxDeadZone, &profile.gimxMultX, &profile.gimxMultY,
+                                                 &profile.gimxExponent, &profile.gimxFilter, &profile.gimxBuffer)
+                                       ? GIMX_MODE_ON : GIMX_MODE_CLASSIC;
 
                 profile.curveType = -1;
                 profile.curveExponent = 0.0f;
@@ -1372,6 +1482,18 @@ bool LoadMappingsFromJson(const std::string& jsonString) {
                     data->profileKeyStorage.push_back(std::move(ownedKeys));
                 }
 
+                profile.macros = nullptr;
+                profile.macroCount = 0;
+                if (p.HasMember("macros") && p["macros"].IsArray()) {
+                    std::unique_ptr<std::vector<HidButtonMacro>> ownedMacros(new std::vector<HidButtonMacro>());
+                    ReadMacroArray(p["macros"], *ownedMacros);
+                    if (!ownedMacros->empty()) {
+                        profile.macros = ownedMacros->data();
+                        profile.macroCount = static_cast<uint8_t>(ownedMacros->size());
+                    }
+                    data->profileMacroStorage.push_back(std::move(ownedMacros));
+                }
+
                 data->profileEntries.push_back(profile);
             }
         }
@@ -1420,6 +1542,34 @@ bool LoadMappingsFromFile(const std::string& filepath) {
     file.close();
 
     return LoadMappingsFromJson(jsonContent);
+}
+
+// Mirrors ReadMacroArray: the old form for one held combo, "repeat" only when set.
+template <class Alloc>
+static rapidjson::Value MacroArrayToJson(const HidButtonMacro* list, uint8_t count, Alloc& alloc) {
+    using namespace rapidjson;
+    Value macros(kArrayType);
+    for (uint8_t i = 0; list && i < count; i++) {
+        const HidButtonMacro& mc = list[i];
+        if (mc.stepCount == 0) continue;
+        Value mv(kObjectType);
+        mv.AddMember("idx", mc.idx, alloc);
+        if (mc.stepCount == 1 && mc.steps[0].ms == 0) {
+            mv.AddMember("fields", MacroMaskToJson(mc.steps[0].mask, alloc), alloc);
+        } else {
+            Value steps(kArrayType);
+            for (uint8_t k = 0; k < mc.stepCount; k++) {
+                Value sv(kObjectType);
+                sv.AddMember("fields", MacroMaskToJson(mc.steps[k].mask, alloc), alloc);
+                sv.AddMember("ms", mc.steps[k].ms, alloc);
+                steps.PushBack(sv, alloc);
+            }
+            mv.AddMember("steps", steps, alloc);
+        }
+        if (mc.repeat) mv.AddMember("repeat", true, alloc);
+        macros.PushBack(mv, alloc);
+    }
+    return macros;
 }
 
 std::string SaveMappingsToJson() {
@@ -1471,26 +1621,7 @@ std::string SaveMappingsToJson() {
         }
 
         // Macros, mirrors the parser above: the old form for one held combo.
-        Value macros(kArrayType);
-        for (uint8_t i = 0; i < m.macroCount; i++) {
-            const HidButtonMacro& mc = m.macros[i];
-            if (mc.stepCount == 0) continue;
-            Value mv(kObjectType);
-            mv.AddMember("idx", mc.idx, alloc);
-            if (mc.stepCount == 1 && mc.steps[0].ms == 0) {
-                mv.AddMember("fields", MacroMaskToJson(mc.steps[0].mask, alloc), alloc);
-            } else {
-                Value steps(kArrayType);
-                for (uint8_t k = 0; k < mc.stepCount; k++) {
-                    Value sv(kObjectType);
-                    sv.AddMember("fields", MacroMaskToJson(mc.steps[k].mask, alloc), alloc);
-                    sv.AddMember("ms", mc.steps[k].ms, alloc);
-                    steps.PushBack(sv, alloc);
-                }
-                mv.AddMember("steps", steps, alloc);
-            }
-            macros.PushBack(mv, alloc);
-        }
+        Value macros = MacroArrayToJson(m.macros, m.macroCount, alloc);
         if (!macros.Empty()) {
             entry.AddMember("macros", macros, alloc);
         }
@@ -1570,16 +1701,9 @@ std::string SaveMappingsToJson() {
         if (m.smoothingMs > 0) {
             entry.AddMember("smoothingMs", m.smoothingMs, alloc);
         }
-        if (m.gimxOn) {   // GIMX method (1.4.2): kept when a Studio saves the file
-            rapidjson::Value g(rapidjson::kObjectType);
-            g.AddMember("deadZone", (double)m.gimxDeadZone, alloc);
-            g.AddMember("multX", (double)m.gimxMultX, alloc);
-            g.AddMember("multY", (double)m.gimxMultY, alloc);
-            g.AddMember("exponent", (double)m.gimxExponent, alloc);
-            g.AddMember("buffer", m.gimxBuffer, alloc);
-            g.AddMember("filter", (double)m.gimxFilter, alloc);
-            entry.AddMember("gimx", g, alloc);
-        }
+        if (m.gimxOn)   // GIMX method (1.4.2): kept when a Studio saves the file
+            entry.AddMember("gimx", GimxJson(true, m.gimxDeadZone, m.gimxMultX, m.gimxMultY, m.gimxExponent,
+                                             m.gimxFilter, m.gimxBuffer, alloc), alloc);
         if (m.adsSensitivity > 0) {
             entry.AddMember("adsSensitivity", m.adsSensitivity, alloc);
         }
@@ -1625,6 +1749,9 @@ std::string SaveMappingsToJson() {
                 if (p.stickLayout > 0) {
                     prof.AddMember("stickLayout", (int)p.stickLayout, alloc);
                 }
+                if (p.gimxMode != GIMX_MODE_INHERIT)
+                    prof.AddMember("gimx", GimxJson(p.gimxMode == GIMX_MODE_ON, p.gimxDeadZone, p.gimxMultX, p.gimxMultY,
+                                                    p.gimxExponent, p.gimxFilter, p.gimxBuffer, alloc), alloc);
                 if (p.curveType >= 0) {
                     Value curve(kObjectType);
                     curve.AddMember("type", StringRef(CurveTypeToName(static_cast<uint8_t>(p.curveType))), alloc);
@@ -1660,6 +1787,10 @@ std::string SaveMappingsToJson() {
                     if (!keys.Empty()) {
                         prof.AddMember("keys", keys, alloc);
                     }
+                }
+                if (p.macroCount > 0) {
+                    Value pm = MacroArrayToJson(p.macros, p.macroCount, alloc);
+                    if (!pm.Empty()) prof.AddMember("macros", pm, alloc);
                 }
                 profiles.PushBack(prof, alloc);
             }

@@ -84,8 +84,41 @@ int main() {
 	assert(LoadMappingsFromFile("test_gimx2.json"));
 	m = FindMapping(0x24AE, 0x2015);
 	assert(m && m->gimxOn && fabsf(m->gimxMultX - 3.41f) < 0.01f && m->gimxBuffer == 2);
+	// 9. Per game (1.4.2): a profile turns GIMX on for its game only, or off over a device block.
+	const char* json3 =
+		"[ { \"vid\": 9390, \"pid\": 8213, \"profiles\": ["
+		"    { \"titleId\": 1112737747, \"gimx\": { \"on\": true, \"deadZone\": 30, \"multX\": 6, \"multY\": 7, \"exponent\": 0.9, \"buffer\": 3, \"filter\": 0.4 } },"
+		"    { \"titleId\": 1263339509, \"mouseSensitivity\": 20000 } ] },"
+		"  { \"vid\": 1133, \"pid\": 49271, \"gimx\": { \"deadZone\": 10 },"
+		"    \"profiles\": [ { \"titleId\": 1263339509, \"gimx\": { \"on\": false } } ] } ]";
+	f = fopen("test_gimx3.json", "wb");
+	fputs(json3, f);
+	fclose(f);
+	assert(LoadMappingsFromFile("test_gimx3.json"));
+	m = FindMapping(0x24AE, 0x2015);
+	EffectiveMouseSettings rw = ResolveEffectiveMouseSettings(m, 0x425307D3);   // Rogue Warrior
+	assert(rw.gimxOn && fabsf(rw.gimxDeadZone - 30.0f) < 0.01f && fabsf(rw.gimxMultY - 7.0f) < 0.01f && rw.gimxBuffer == 3);
+	assert(!ResolveEffectiveMouseSettings(m, 0x4B4D07F5).gimxOn);              // other game: device has no GIMX
+	assert(!ResolveEffectiveMouseSettings(m, 0).gimxOn);                       // dashboard
+	const HidDeviceMapping* m2 = FindMapping(0x046D, 0xC077);
+	assert(ResolveEffectiveMouseSettings(m2, 0x415608CB).gimxOn);              // device block applies
+	assert(!ResolveEffectiveMouseSettings(m2, 0x4B4D07F5).gimxOn);             // "on": false wins for that game
+	// Studio save (SetMouseProfileGimx + SaveMappingsToFile) round trip.
+	assert(SetMouseProfileGimx(0x24AE, 0x2015, 0x4B4D07F5, GIMX_MODE_ON, 25.0f, 5.0f, 5.0f, 0.8f, 0.5f, 2));
+	assert(!SetMouseProfileGimx(0x24AE, 0x2015, 0x12345678, GIMX_MODE_ON, 25.0f, 5.0f, 5.0f, 0.8f, 0.5f, 2));   // no such profile
+	assert(SetMouseProfileGimx(0x24AE, 0x2015, 0x425307D3, GIMX_MODE_ON, 500.0f, 6.0f, 7.0f, 9.0f, 0.4f, 99)); // clamped
+	assert(SaveMappingsToFile("test_gimx4.json"));
+	assert(LoadMappingsFromFile("test_gimx4.json"));
+	m = FindMapping(0x24AE, 0x2015);
+	rw = ResolveEffectiveMouseSettings(m, 0x4B4D07F5);
+	assert(rw.gimxOn && fabsf(rw.gimxDeadZone - 25.0f) < 0.01f && rw.gimxBuffer == 2 && rw.mouseSensitivity == 20000);
+	rw = ResolveEffectiveMouseSettings(m, 0x425307D3);
+	assert(rw.gimxOn && rw.gimxDeadZone == 0.0f && rw.gimxExponent == 1.0f && rw.gimxBuffer == 1);
+	assert(!ResolveEffectiveMouseSettings(FindMapping(0x046D, 0xC077), 0x4B4D07F5).gimxOn);
 	remove("test_gimx.json");
 	remove("test_gimx2.json");
+	remove("test_gimx3.json");
+	remove("test_gimx4.json");
 
 	printf("test_gimx: all checks passed\n");
 	return 0;
