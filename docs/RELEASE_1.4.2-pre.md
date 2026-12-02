@@ -4,7 +4,7 @@
 
 > **A preview.** It builds on 1.4.1 with what you asked for most: install it anywhere, use it with only a controller, see what you change before it is saved, and send a report in one click. Tested on one console (Slim) so far: your reports decide what goes into the final version.
 
-> **Testers wanted:** share your logs, feedback and videos in the **[1.4.2 testers discussion](DISCUSSION_LINK)**.
+> **Testers wanted:** share your logs, feedback and videos in the **[1.4.2 testers discussion](https://github.com/HB-Agadir/x360remap/discussions/12)**.
 
 > **Offline only.** Taking a modified console onto Xbox Live can get it banned by Microsoft.
 
