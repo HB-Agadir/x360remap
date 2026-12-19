@@ -24,7 +24,7 @@ A fork of [hiddriver360](https://github.com/EinTim23/hiddriver360) by EinTim23.
 
 ---
 
-## What's in 1.4.3 (preview)
+## What's in 1.4.3
 
 - **Games page as large covers** on the console: each game has its own page with direct aim,
   keys, turbo and macros, and mouse settings.
