@@ -173,7 +173,7 @@ CamJobView CamFinderView() {
     if (!pending.empty()) {
         // Same checks as a pasted line; the model is only touched on this thread.
         std::string err;
-        const bool imported = ImportCameraLines(pending, 0, err) > 0;
+        const bool imported = ImportCameraLines(pending, 0, err, SHARED_XENIA) > 0;
         std::lock_guard<std::mutex> l(g_lock);
         if (imported) g_view.line = pending;
         else { g_view.state = CAMJOB_FAILED; g_view.error = CAMERR_REFUSED; g_view.note = err.empty() ? pending : err; }

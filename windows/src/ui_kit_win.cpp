@@ -90,6 +90,29 @@ bool PillButton(const char* id, float x, float y, float w, float h, const char* 
     return clicked;
 }
 
+bool ActionButton(const char* id, float x, float y, const char* label, int style, int align, bool enabled, float h, float* outW, float fixedW) {
+    const float w = fixedW > 0.0f ? fixedW : TxtW(g_fontGBodyM, 15.0f, label) + 26.0f;
+    if (align == 1) x -= w * 0.5f;
+    else if (align == 2) x -= w;
+    if (outW) *outW = w;
+    bool hot = false;
+    const bool clicked = Button(id, x, y, w, h, &hot) && enabled;
+    hot = hot && enabled;
+    const bool down = hot && ImGui::IsItemActive();
+    unsigned fill, line, ink;
+    if (style == BTN_PRIMARY) { fill = hot ? kHover : kGold; line = fill; ink = kInk; }
+    else if (style == BTN_SECONDARY) { fill = hot ? 0x214A7E : 0x173A66; line = hot ? 0x4C7DBA : 0x2D5A90; ink = kTxt; }
+    else { fill = hot ? 0x1A2B47 : 0x0C1628; line = hot ? kGold : 0x2F4A70; ink = hot ? kTxt : kTxt2; }
+    if (down) fill = style == BTN_PRIMARY ? kGold : 0x0A1220;
+    const int a = enabled ? 255 : 110;
+    g_dl->AddRectFilled(P(x, y), P(x + w, y + h), Col(fill, enabled ? 235 : 120), 5.0f * g_k);
+    g_dl->AddRect(P(x, y), P(x + w, y + h), Col(line, a), 5.0f * g_k, ImDrawCornerFlags_All, 1.0f);
+    if (ImGui::IsItemFocused() && enabled)
+        g_dl->AddRect(P(x - 2.0f, y - 2.0f), P(x + w + 2.0f, y + h + 2.0f), Col(kGold, 200), 6.0f * g_k, ImDrawCornerFlags_All, 1.5f);
+    Txt(g_fontGBodyM, 15.0f, x + w * 0.5f, y + (h - 15.0f) * 0.5f - 1.0f, enabled ? ink : kTxt3, label, 1, a);
+    return clicked;
+}
+
 bool Slider(const char* id, float x, float y, float w, int* value, int minV, int maxV) {
     bool hot = false;
     Button(id, x - 8.0f, y - 10.0f, w + 16.0f, 20.0f, &hot);

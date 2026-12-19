@@ -65,6 +65,7 @@ void DefaultSettings() {
     g_settings.seenRelease = 0;
     g_settings.xeniaExe[0] = 0;
     g_settings.destination = 0;
+    g_settings.shareLines = 0;
 }
 
 void LoadSettings() {
@@ -90,8 +91,12 @@ void LoadSettings() {
         else if (key == "seen_release") g_settings.seenRelease = _atoi64(val.c_str());
         else if (key == "xenia_exe")    CopyText(g_settings.xeniaExe, sizeof(g_settings.xeniaExe), val);
         else if (key == "destination")  g_settings.destination = atoi(val.c_str());
+        else if (key == "share_lines")  g_settings.shareLines = atoi(val.c_str());
+        else if (key == "report_name")  CopyText(g_settings.reportName, sizeof(g_settings.reportName), val);
+        else if (key == "report_github") CopyText(g_settings.reportGithub, sizeof(g_settings.reportGithub), val);
     }
     if (g_settings.ftpPort <= 0 || g_settings.ftpPort > 65535) g_settings.ftpPort = 21;
+    if (g_settings.shareLines < 0 || g_settings.shareLines > 2) g_settings.shareLines = 0;   // unreadable: ask again
     if (g_settings.language < 0 || g_settings.language > 3) g_settings.language = 1;
 }
 
@@ -251,7 +256,10 @@ void SaveSettings() {
       << "update_previews=" << (g_settings.updatePreviews ? 1 : 0) << "\r\n"
       << "seen_release=" << g_settings.seenRelease << "\r\n"
       << "xenia_exe=" << g_settings.xeniaExe << "\r\n"
-      << "destination=" << g_settings.destination << "\r\n";
+      << "destination=" << g_settings.destination << "\r\n"
+      << "share_lines=" << g_settings.shareLines << "\r\n"
+      << "report_name=" << g_settings.reportName << "\r\n"
+      << "report_github=" << g_settings.reportGithub << "\r\n";
     WriteWholeFile(g_dataDir + "settings.ini", o.str());
 }
 

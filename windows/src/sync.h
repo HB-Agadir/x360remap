@@ -31,6 +31,7 @@ void Stop();
 void Update();   // once per frame, main thread
 
 void Pull();
+void RefreshAurora();   // reads Aurora's game library again (Games page "Refresh"), settings untouched
 void Push();
 void RefreshLogs();
 void SetSwitch(const std::string& fileName, bool on);
@@ -88,6 +89,8 @@ void InstallXex(const std::string& pluginXex, const std::string& studioXex);
 void ApplyLaunchIniFix();
 // Puts the "X360Remap Setup" utility script in Aurora (the user runs it there).
 void InstallAuroraSetupScript();
+// Sends the Studio's cover to Aurora (InstallStudioCover), once Aurora lists the Studio.
+void SendStudioCover();
 // Cold reboot over xbdm, then waits (up to 4 min) for the plugin's new log.
 void RebootAndWait();
 

@@ -23,7 +23,9 @@ const char* const kCamKnownLines[] = {
 	// --- Found with Xenia Camera Finder (2026-10-08) -------------------------
 	"415608CB 4E77262A 00000000 82743CBC 82743CB8 -1 -1 deg Modern Warfare 3 (solo)",
 	"41560817 4ABDA6F4 00000000 82648B60 82648B5C -1 -1 deg Modern Warfare 2 (solo)",
-	"v2 54510842 4B6AD04C 00000000 1 82994CC0 00000000 00000354 FFFFFFFC 1 -1 deg Metro 2033",
+	// Metro 2033: base 829B94E0 aims in Xenia (HB, 2026-11-22 and 2026-12-16); the old base
+	// 82994CC0 pointed at an object that changes every few seconds there.
+	"v2 54510842 4B6AD04C 00000000 1 829B94E0 00000000 00000354 FFFFFFFC 1 -1 deg Metro 2033",
 	"v2 4B4D07F5 5162D4B3 00000000 2 82ED6028 000001C0 00002E90 FFFFFFFC 1 -1 rad Metro Last Light",
 	// Found on a tester's console with the F12 search (2026-10-13), version
 	// 0.0.9.21 (title update 9), played in private match.

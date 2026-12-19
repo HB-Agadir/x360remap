@@ -1,296 +1,263 @@
-// "How it works" on Windows (2026-11-18, HB): one tutorial for the console Studio,
-// one for this app, one step per page. Texts only exist here (win_i18n L4); the
-// console keeps its one-page DrawUiGlossyHowTo.
+// "How it works" on Windows, redone 2026-12-12 (HB: the 8-page slideshow was a disaster).
+// One page, three paths side by side: play on the PC with Xenia, play on the console, set the
+// console up from the PC. Every step has a picture and opens the real page or dialog it talks
+// about. A strip at the bottom shows the in-game keys of both sides. The console Studio keeps
+// its own one-page DrawUiGlossyHowTo.
 #include "guide_win.h"
 
 #include "../../application/glossy_assets.h"
+#include "../../application/theme.h"
 #include "../../application/ui_glossy.h"
+#include "ui_kit_win.h"
+#include "ui_win.h"
 #include "win_i18n.h"
+
+#include <stdio.h>
+
+using namespace kit;
 
 namespace {
 
-int s_guide = 1;   // the Windows guide first: this is the Windows app
-int s_step = 0;
+enum Go { GO_NONE, GO_TAB, GO_DIALOG };
 
-GlossyGuideStep Step(const char* title, const char* text, int a0 = -1, int a1 = -1, int a2 = -1, int a3 = -1) {
-    GlossyGuideStep s;
-    s.title = title;
-    s.text = text;
-    s.art[0] = a0; s.art[1] = a1; s.art[2] = a2; s.art[3] = a3;
+struct GuideStep {
+    int pic[2];          // glossy images, -1 = none
+    const char* title;
+    const char* text;
+    int go;              // GO_*
+    int tab;             // GO_TAB
+    const char* dialog;  // GO_DIALOG: UiWinOpenDialog name
+};
+
+const int KIT = 1000;   // pictures >= KIT are kit vector icons (KIT + kit::Icon)
+
+// A glossy image fitted in a box (the glow margin is cut off), centred on cx, cy.
+void Pic(int id, float cx, float cy, float boxW, float boxH, int alpha = 255) {
+    if (id >= KIT) {
+        const float sz = (boxW < boxH ? boxW : boxH) * (id == KIT + IC_HELP ? 1.6f : 0.8f);   // the help glyph is drawn small
+        DrawIcon((Icon)(id - KIT), cx, cy, sz, kGold);
+        return;
+    }
+    ImTextureID tex = 0;
+    int tw = 0, th = 0, pad = 0;
+    if (id < 0 || !UiGlossyTexture(id, &tex, &tw, &th, &pad)) return;
+    const float uw = (float)(tw - 2 * pad), uh = (float)(th - 2 * pad);
+    if (uw <= 0.0f || uh <= 0.0f) return;
+    const float s = boxW / uw < boxH / uh ? boxW / uw : boxH / uh;
+    const float w = uw * s, h = uh * s;
+    const ImVec2 uv0((float)pad / tw, (float)pad / th), uv1(1.0f - (float)pad / tw, 1.0f - (float)pad / th);
+    g_dl->AddImage(tex, P(cx - w * 0.5f, cy - h * 0.5f), P(cx + w * 0.5f, cy + h * 0.5f), uv0, uv1, IM_COL32(255, 255, 255, alpha));
+}
+
+// A key cap: its glossy picture when there is one, else a drawn cap with the label.
+float KeyCap(int pic, const char* label, float x, float cy) {
+    if (pic >= 0) { Pic(pic, x + 17.0f, cy, 34.0f, 34.0f); return 34.0f; }
+    const float w = TxtW(g_fontGCaps, 13.0f, label) + 16.0f;
+    g_dl->AddRectFilled(P(x, cy - 15.0f), P(x + w, cy + 15.0f), Col(0x1C2838), 6.0f * g_k);
+    g_dl->AddRect(P(x, cy - 15.0f), P(x + w, cy + 15.0f), Col(0x4A5E78), 6.0f * g_k, ImDrawCornerFlags_All, 1.0f);
+    Txt(g_fontGCaps, 13.0f, x + w * 0.5f, cy - 8.0f, kTxt, label, 1);
+    return w;
+}
+
+// Wraps text to a width; returns the height used.
+float Wrap(ImFont* f, float size, float x, float y, float w, unsigned rgb, const char* t, float lineH) {
+    char line[256];
+    float yy = y;
+    const char* p = t;
+    while (*p) {
+        int n = 0, lastSpace = -1;
+        while (p[n] && p[n] != '\n' && n < 255) {
+            line[n] = p[n];
+            line[n + 1] = 0;
+            if (TxtW(f, size, line) > w) break;
+            if (p[n] == ' ') lastSpace = n;
+            n++;
+        }
+        if (p[n] && p[n] != '\n' && lastSpace > 0) n = lastSpace;
+        line[n] = 0;
+        Txt(f, size, x, yy, rgb, line);
+        yy += lineH;
+        p += n;
+        while (*p == ' ' || *p == '\n') p++;
+    }
+    return yy - y;
+}
+
+void Column(int col, float x, float y, float w, float h, int pic, const char* title, const char* sub,
+            const GuideStep* steps, int n, int& tab) {
+    Card(x, y, w, h);
+    // Header: picture, title, one line saying who it is for
+    Pic(pic, x + 46.0f, y + 44.0f, 58.0f, 58.0f);
+    Txt(g_fontGTitle, 26.0f, x + 86.0f, y + 18.0f, kGold, title);
+    Txt(g_fontGSmall, 15.0f, x + 86.0f, y + 50.0f, kTxt3, sub);
+    g_dl->AddRectFilledMultiColor(P(x + 20.0f, y + 82.0f), P(x + w * 0.7f, y + 84.0f),
+                                  Col(kGold, 160), Col(kGold, 0), Col(kGold, 0), Col(kGold, 160));
+    const float stepH = (h - 100.0f) / n;
+    for (int i = 0; i < n; i++) {
+        const GuideStep& s = steps[i];
+        const float sy = y + 94.0f + i * stepH;
+        char id[24];
+        _snprintf(id, sizeof(id) - 1, "##gd%d_%d", col, i);
+        id[sizeof(id) - 1] = 0;
+        bool hot = false;
+        bool clicked = false;
+        if (s.go != GO_NONE) clicked = Button(id, x + 10.0f, sy, w - 20.0f, stepH - 6.0f, &hot);
+        if (hot) g_dl->AddRectFilled(P(x + 10.0f, sy), P(x + w - 10.0f, sy + stepH - 6.0f), Col(0xFFFFFF, 14), 10.0f * g_k);
+        // number
+        const float ncx = x + 30.0f, ncy = sy + 24.0f;
+        g_dl->AddCircle(P(ncx, ncy), 13.0f * g_k, Col(kGold), 24, 1.5f * g_k);
+        char num[4];
+        _snprintf(num, sizeof(num) - 1, "%d", i + 1);
+        num[sizeof(num) - 1] = 0;
+        Txt(g_fontGBodyM, 17.0f, ncx, ncy - 10.0f, kGold, num, 1);
+        // pictures
+        const float pcx = x + 82.0f, pcy = sy + (stepH - 6.0f) * 0.5f;
+        if (s.pic[1] >= 0) { Pic(s.pic[0], pcx - 14.0f, pcy - 6.0f, 40.0f, 40.0f); Pic(s.pic[1], pcx + 14.0f, pcy + 6.0f, 40.0f, 40.0f); }
+        else Pic(s.pic[0], pcx, pcy, 54.0f, 54.0f);
+        // words
+        const float tx = x + 122.0f, tw = w - 122.0f - (s.go != GO_NONE ? 48.0f : 16.0f);
+        Txt(g_fontGBodyM, 18.0f, tx, sy + 6.0f, kTxt, s.title);
+        Wrap(g_fontGSmall, 15.0f, tx, sy + 30.0f, tw, kTxt2, s.text, 18.0f);
+        if (s.go != GO_NONE) {
+            const float ax = x + w - 30.0f, ay = sy + (stepH - 6.0f) * 0.5f;
+            const unsigned c = hot ? kGold : 0x4A5E78;
+            g_dl->AddLine(P(ax - 5.0f, ay - 8.0f), P(ax + 3.0f, ay), Col(c), 2.0f * g_k);
+            g_dl->AddLine(P(ax + 3.0f, ay), P(ax - 5.0f, ay + 8.0f), Col(c), 2.0f * g_k);
+        }
+        if (i + 1 < n)
+            g_dl->AddLine(P(x + 30.0f, sy + 40.0f), P(x + 30.0f, sy + stepH - 8.0f), Col(kGold, 70), 1.0f * g_k);
+        if (clicked) {
+            if (s.go == GO_TAB) tab = s.tab;
+            else if (s.go == GO_DIALOG) { if (s.tab >= 0) tab = s.tab; UiWinOpenDialog(s.dialog); }
+        }
+    }
+}
+
+GuideStep S(int p0, int p1, const char* title, const char* text, int go, int tab, const char* dialog = nullptr) {
+    GuideStep s;
+    s.pic[0] = p0; s.pic[1] = p1;
+    s.title = title; s.text = text; s.go = go; s.tab = tab; s.dialog = dialog;
     return s;
 }
 
 }  // namespace
 
-void GuideShowStep(int guide, int step) { s_guide = guide; s_step = step; }
+void GuideShowStep(int, int) {}   // the old slideshow's entry point: one page now, nothing to pick
 
 void DrawGuidePageWin(float w, float h, int& tab) {
-    static GlossyGuideStep console[8], windows[8];
+    (void)h;
+    UiGlossyHeader(tab, w);
+    Begin(w);
+    const float top = 150.0f, colW = 384.0f, gap = 20.0f, colH = 420.0f, x0 = 44.0f;
 
-    // --- the console Studio, on the TV -------------------------------------------
-    console[0] = Step(
-        L4("Installer (une seule fois)", "Install (once)", "Instalar (una sola vez)", "Instalar (uma vez)"),
-        L4("Le plus simple : l'application Windows (onglet Windows, étape 3) fait tout depuis le PC.\n"
-           "À la main : X360Remap.xex dans les plugins de DashLaunch (launch.ini), le dossier X360RemapStudio sur le disque, et la Studio ajoutée dans Aurora.\n"
-           "Redémarre la console : le plugin se charge tout seul à chaque démarrage.",
-           "The easiest way: the Windows app (Windows tab, step 3) does it all from the PC.\n"
-           "By hand: X360Remap.xex in DashLaunch's plugins (launch.ini), the X360RemapStudio folder on the drive, and the Studio added to Aurora.\n"
-           "Restart the console: the plugin loads by itself at every start.",
-           "Lo más sencillo: la aplicación de Windows (pestaña Windows, paso 3) lo hace todo desde el PC.\n"
-           "A mano: X360Remap.xex en los plugins de DashLaunch (launch.ini), la carpeta X360RemapStudio en el disco y la Studio añadida en Aurora.\n"
-           "Reinicia la consola: el plugin se carga solo en cada arranque.",
-           "O mais simples: o aplicativo do Windows (aba Windows, passo 3) faz tudo pelo PC.\n"
-           "À mão: X360Remap.xex nos plugins do DashLaunch (launch.ini), a pasta X360RemapStudio no disco e a Studio adicionada no Aurora.\n"
-           "Reinicie o console: o plugin carrega sozinho a cada inicialização."),
-        GA_PG_GEAR);
-    console[1] = Step(
-        L4("Brancher clavier et souris", "Plug in keyboard and mouse", "Conectar teclado y ratón", "Conectar teclado e mouse"),
-        L4("Branche-les sur les ports USB de la console. Le point vert en haut de la page Clavier & souris confirme qu'ils sont vus.\n"
-           "Seuls les appareils branchés sont listés, et celui qui est branché est choisi.\n"
-           "Un appareil branché avant l'allumage : débranche-le et rebranche-le une fois, quand Aurora est affiché.",
-           "Plug them into the console's USB ports. The green dot at the top of the Keyboard & mouse page confirms they are seen.\n"
-           "Only plugged devices are listed, and the plugged one is selected.\n"
-           "A device plugged in before power-on: unplug it and plug it back once, when Aurora is on screen.",
-           "Conéctalos a los puertos USB de la consola. El punto verde arriba en la página Teclado y ratón confirma que se ven.\n"
-           "Solo se listan los dispositivos conectados, y el conectado queda elegido.\n"
-           "Un dispositivo conectado antes de encender: desconéctalo y vuelve a conectarlo una vez, con Aurora en pantalla.",
-           "Conecte-os nas portas USB do console. O ponto verde no alto da página Teclado e mouse confirma que foram vistos.\n"
-           "Só os dispositivos conectados aparecem, e o conectado fica escolhido.\n"
-           "Um dispositivo conectado antes de ligar: desconecte e conecte de novo uma vez, com o Aurora na tela."),
-        GA_ICON_KB, GA_ICON_MS);
-    console[2] = Step(
-        L4("Assigner tes touches", "Assign your keys", "Asignar tus teclas", "Atribuir suas teclas"),
-        L4("Page Clavier & souris : lance l'Assistant (21 étapes), ou clique une seule case puis appuie sur la touche voulue.\n"
-           "Chaque bouton de la manette peut recevoir une touche du clavier ou un bouton de la souris.\n"
-           "« Réglages par défaut » en bas de la page remet tout à l'origine.",
-           "Keyboard & mouse page: run the Wizard (21 steps), or click a single cell and press the key you want.\n"
-           "Every controller button can take a keyboard key or a mouse button.\n"
-           "\"Default settings\" at the bottom of the page puts everything back to the start.",
-           "Página Teclado y ratón: lanza el Asistente (21 pasos), o pulsa una sola casilla y luego la tecla que quieras.\n"
-           "Cada botón del mando puede recibir una tecla o un botón del ratón.\n"
-           "\"Ajustes por defecto\" abajo en la página lo devuelve todo al principio.",
-           "Página Teclado e mouse: rode o Assistente (21 passos), ou clique numa casa e aperte a tecla desejada.\n"
-           "Cada botão do controle pode receber uma tecla ou um botão do mouse.\n"
-           "\"Configurações padrão\" no fim da página volta tudo ao início."),
-        GA_K_W, GA_K_A, GA_KP_A_S);
-    console[3] = Step(
-        L4("Régler la souris", "Tune the mouse", "Ajustar el ratón", "Ajustar o mouse"),
-        L4("Mesure ta souris une fois avec une feuille A4 (bouton Mesurer la souris) : la sensibilité devient la même d'une souris à l'autre.\n"
-           "Ensuite : sensibilité, zone morte, anti-zone morte, lissage, inverser Y. Clique un bouton de la souris pour changer ce qu'il fait.\n"
-           "Si la souris se comporte mal : page Calibrer.",
-           "Measure your mouse once with an A4 sheet (Measure the mouse button): sensitivity then stays the same from one mouse to another.\n"
-           "Then: sensitivity, dead zone, anti-deadzone, smoothing, invert Y. Click a mouse button to change what it does.\n"
-           "If the mouse acts strange: Calibrate page.",
-           "Mide tu ratón una vez con una hoja A4 (botón Medir el ratón): la sensibilidad queda igual de un ratón a otro.\n"
-           "Después: sensibilidad, zona muerta, anti zona muerta, suavizado, invertir Y. Pulsa un botón del ratón para cambiar lo que hace.\n"
-           "Si el ratón se porta mal: página Calibrar.",
-           "Meça seu mouse uma vez com uma folha A4 (botão Medir o mouse): a sensibilidade fica igual de um mouse para outro.\n"
-           "Depois: sensibilidade, zona morta, antizona morta, suavização, inverter Y. Clique num botão do mouse para mudar o que ele faz.\n"
-           "Se o mouse se comportar mal: página Calibrar."),
-        GA_PG_MEASURE);
-    console[4] = Step(
-        L4("Manette USB et macros", "USB controller and macros", "Mando USB y macros", "Controle USB e macros"),
-        L4("Une manette USB branchée sur la console apparaît dans la barre des appareils. Clique-la pour ouvrir sa page.\n"
-           "Là : réattribuer ses boutons, régler ses sticks, et créer des macros (une suite de boutons déclenchée par un seul).",
-           "A USB controller plugged into the console shows up in the device bar. Click it to open its page.\n"
-           "There: remap its buttons, tune its sticks, and make macros (a sequence of buttons started by a single one).",
-           "Un mando USB conectado a la consola aparece en la barra de dispositivos. Púlsalo para abrir su página.\n"
-           "Ahí: reasignar sus botones, ajustar sus sticks y crear macros (una serie de botones lanzada por uno solo).",
-           "Um controle USB conectado ao console aparece na barra de dispositivos. Clique nele para abrir sua página.\n"
-           "Lá: reatribuir os botões, ajustar os analógicos e criar macros (uma sequência de botões disparada por um só)."),
-        GA_PAD_FRONT);
-    console[5] = Step(
-        L4("Profils de jeu", "Game profiles", "Perfiles de juego", "Perfis de jogo"),
-        L4("Des réglages différents pour un jeu : page Profils de jeux, choisis sa jaquette et règle-le. Le profil s'active tout seul quand le jeu démarre.\n"
-           "En jeu, maintiens F9 quelques secondes : les réglages du moment sont enregistrés dans le profil de ce jeu.",
-           "Different settings for one game: Game profiles page, pick its cover and tune it. The profile switches on by itself when the game starts.\n"
-           "In game, hold F9 for a few seconds: the current settings are saved into this game's profile.",
-           "Ajustes distintos para un juego: página Perfiles de juegos, elige su carátula y ajústalo. El perfil se activa solo cuando arranca el juego.\n"
-           "En el juego, mantén F9 unos segundos: los ajustes del momento se guardan en el perfil de ese juego.",
-           "Configurações diferentes para um jogo: página Perfis de jogos, escolha a capa e ajuste. O perfil liga sozinho quando o jogo começa.\n"
-           "No jogo, segure F9 alguns segundos: as configurações do momento são salvas no perfil desse jogo."),
-        GA_K_F9);
-    console[6] = Step(
-        L4("En jeu, sans revenir ici", "In game, without coming back here", "En el juego, sin volver aquí", "No jogo, sem voltar aqui"),
-        L4("BACK + START (maintenir) : liaison rapide, puis le bouton de la manette et la touche qui le remplace.\n"
-           "F5/F6 sensibilité, F10/F11 zone morte, F7/F8 et F3/F4 anti-zone morte, F1/F2 lissage.\n"
-           "F12 (maintenir) : recherche de la caméra pour la visée directe.\n"
-           "Arrêt défil : joueurs fusionnés / séparés. Win + Maj + X : pause. Alt droite : bouton Guide.",
-           "BACK + START (hold): quick bind, then the controller button and the key that replaces it.\n"
-           "F5/F6 sensitivity, F10/F11 dead zone, F7/F8 and F3/F4 anti-deadzone, F1/F2 smoothing.\n"
-           "F12 (hold): camera search for direct aim.\n"
-           "Scroll Lock: players merged / separate. Win + Shift + X: pause. Right Alt: Guide button.",
-           "BACK + START (mantener): asignación rápida, luego el botón del mando y la tecla que lo sustituye.\n"
-           "F5/F6 sensibilidad, F10/F11 zona muerta, F7/F8 y F3/F4 anti zona muerta, F1/F2 suavizado.\n"
-           "F12 (mantener): búsqueda de la cámara para el apuntado directo.\n"
-           "Bloq Despl: jugadores fusionados / separados. Win + Mayús + X: pausa. Alt derecha: botón Guide.",
-           "BACK + START (segurar): atribuição rápida, depois o botão do controle e a tecla que o substitui.\n"
-           "F5/F6 sensibilidade, F10/F11 zona morta, F7/F8 e F3/F4 antizona morta, F1/F2 suavização.\n"
-           "F12 (segurar): busca da câmera para a mira direta.\n"
-           "Scroll Lock: jogadores mesclados / separados. Win + Shift + X: pausa. Alt direito: botão Guide."),
-        GA_KP_BACK_S, GA_KP_START_S);
-    console[7] = Step(
-        L4("Affichage en jeu et dépannage", "In-game display and help", "Pantalla en el juego y ayuda", "Exibição no jogo e ajuda"),
-        L4("Page Affichage en jeu : dessin du clavier ou de la manette par-dessus le jeu, et infos console (FPS, températures).\n"
-           "En jeu : la touche Windows affiche ou cache le dessin, Windows + I les infos console.\n"
-           "Échap deux fois dans la Studio : retour à Aurora.\n"
-           "Un souci : les journaux sont dans X360RemapStudio (X360Remap_plugin.log, X360Remap_studio.log).",
-           "In-game display page: drawing of the keyboard or controller on top of the game, and console info (FPS, temperatures).\n"
-           "In game: the Windows key shows or hides the drawing, Windows + I the console info.\n"
-           "Esc twice in the Studio: back to Aurora.\n"
-           "A problem: the logs are in X360RemapStudio (X360Remap_plugin.log, X360Remap_studio.log).",
-           "Página Pantalla en juego: dibujo del teclado o del mando encima del juego, e información de la consola (FPS, temperaturas).\n"
-           "En el juego: la tecla Windows muestra u oculta el dibujo, Windows + I la información de la consola.\n"
-           "Esc dos veces en la Studio: volver a Aurora.\n"
-           "Un problema: los registros están en X360RemapStudio (X360Remap_plugin.log, X360Remap_studio.log).",
-           "Página Exibição no jogo: desenho do teclado ou do controle sobre o jogo, e informações do console (FPS, temperaturas).\n"
-           "No jogo: a tecla Windows mostra ou oculta o desenho, Windows + I as informações do console.\n"
-           "Esc duas vezes na Studio: volta ao Aurora.\n"
-           "Um problema: os registros ficam em X360RemapStudio (X360Remap_plugin.log, X360Remap_studio.log)."),
-        GA_K_WIN, GA_K_I);
+    const GuideStep pc[4] = {
+        S(KIT + IC_GAMES, -1,
+          L4("Ajoute tes dossiers de jeux", "Add your game folders", "Añade tus carpetas de juegos", "Adicione suas pastas de jogos"),
+          L4("ISO, dossiers extraits, GOD et XBLA sont trouvés tout seuls.", "ISO, extracted folders, GOD and XBLA are found by themselves.",
+             "ISO, carpetas extraídas, GOD y XBLA se encuentran solos.", "ISO, pastas extraídas, GOD e XBLA são achados sozinhos."),
+          GO_DIALOG, 1, "games-folders"),
+        S(GA_ICON_KB, GA_ICON_MS,
+          L4("Règle tes touches et ta souris", "Set your keys and mouse", "Ajusta tus teclas y tu ratón", "Ajuste suas teclas e seu mouse"),
+          L4("Clique un bouton de la manette, puis appuie sur la touche voulue.", "Click a controller button, then press the key you want.",
+             "Pulsa un botón del mando y luego la tecla que quieras.", "Clique num botão do controle e aperte a tecla desejada."),
+          GO_TAB, 0),
+        S(GA_PAD_FRONT, -1,
+          L4("Joue dans Xenia", "Play in Xenia", "Juega en Xenia", "Jogue no Xenia"),
+          L4("Choisis un jeu, puis Jouer dans Xenia. F12 active la visée souris.", "Pick a game, then Play in Xenia. F12 turns mouse aiming on.",
+             "Elige un juego y luego Jugar en Xenia. F12 activa el apuntado.", "Escolha um jogo e depois Jogar no Xenia. F12 liga a mira."),
+          GO_TAB, 1),
+        S(GA_PG_CALIB, -1,
+          L4("La souris traîne ? Camera Finder", "Mouse lagging? Camera Finder", "¿El ratón se retrasa? Camera Finder", "Mouse atrasando? Camera Finder"),
+          L4("Il trouve la caméra du jeu : la souris vise alors directement.", "It finds the game's camera: the mouse then aims directly.",
+             "Encuentra la cámara del juego: el ratón apunta directo.", "Ele acha a câmera do jogo: o mouse mira direto."),
+          GO_TAB, 1),
+    };
+    const GuideStep console[4] = {
+        S(GA_ICON_KB, GA_ICON_MS,
+          L4("Branche clavier et souris", "Plug in keyboard and mouse", "Conecta teclado y ratón", "Conecte teclado e mouse"),
+          L4("Sur la console, une fois Aurora affiché. Puis Recevoir ici.", "Into the console, once Aurora is showing. Then Receive here.",
+             "En la consola, con Aurora en pantalla. Luego Recibir aquí.", "No console, com o Aurora na tela. Depois Receber aqui."),
+          GO_TAB, 0),
+        S(GA_K_W, GA_K_ENTER,
+          L4("Règle, puis Envoyer", "Set up, then Send", "Ajusta y luego Enviar", "Ajuste e depois Enviar"),
+          L4("Tout se garde sur le PC ; Envoyer le met sur la console.", "Everything is kept on the PC; Send puts it on the console.",
+             "Todo se guarda en el PC; Enviar lo pone en la consola.", "Tudo fica no PC; Enviar coloca no console."),
+          GO_TAB, 0),
+        S(KIT + IC_GAMES, -1,
+          L4("Un profil par jeu", "One profile per game", "Un perfil por juego", "Um perfil por jogo"),
+          L4("Choisis le jeu, ouvre sa fiche : il s'active tout seul en jeu.", "Pick the game, open its page: it switches on by itself in game.",
+             "Elige el juego, abre su ficha: se activa solo en el juego.", "Escolha o jogo, abra a ficha: ele liga sozinho no jogo."),
+          GO_TAB, 1),
+        S(GA_KP_BACK_S, GA_KP_START_S,
+          L4("En jeu, sans revenir ici", "In game, without coming back", "En el juego, sin volver aquí", "No jogo, sem voltar aqui"),
+          L4("BACK + START (maintenir) : changer une touche sur place.", "BACK + START (hold): change a key on the spot.",
+             "BACK + START (mantener): cambiar una tecla al momento.", "BACK + START (segurar): trocar uma tecla na hora."),
+          GO_DIALOG, -1, "shortcuts"),
+    };
+    const GuideStep setup[4] = {
+        S(KIT + IC_CONSOLE, -1,
+          L4("Console dans Aurora, même réseau", "Console in Aurora, same network", "Consola en Aurora, misma red", "Console no Aurora, mesma rede"),
+          L4("L'application la trouve seule. Sinon, entre son adresse IP.", "The app finds it by itself. Otherwise, type its IP address.",
+             "La aplicación la encuentra sola. Si no, escribe su IP.", "O aplicativo a acha sozinho. Senão, digite o IP."),
+          GO_DIALOG, -1, "connection"),
+        S(GA_PG_GEAR, -1,
+          L4("Installer et réparer", "Install and repair", "Instalar y reparar", "Instalar e reparar"),
+          L4("Plugin, Studio et launch.ini, avec copie de sauvegarde avant.", "Plugin, Studio and launch.ini, with a backup first.",
+             "Plugin, Studio y launch.ini, con copia de seguridad antes.", "Plugin, Studio e launch.ini, com cópia de segurança antes."),
+          GO_DIALOG, -1, "install"),
+        S(GA_KP_GUIDE, -1,
+          L4("Redémarrage et vérification", "Restart and check", "Reinicio y comprobación", "Reinício e verificação"),
+          L4("La console redémarre, puis l'application vérifie le plugin.", "The console restarts, then the app checks the plugin.",
+             "La consola se reinicia y la aplicación comprueba el plugin.", "O console reinicia e o aplicativo verifica o plugin."),
+          GO_NONE, -1),
+        S(KIT + IC_HELP, -1,
+          L4("Un souci ? Envoie un rapport", "A problem? Send a report", "¿Un problema? Envía un informe", "Um problema? Envie um relatório"),
+          L4("Page Support : les journaux partent en un clic, sans données perso.", "Support page: the logs go in one click, no personal data.",
+             "Página Soporte: los registros se envían en un clic, sin datos personales.", "Página Suporte: os registros vão num clique, sem dados pessoais."),
+          GO_TAB, 4),
+    };
 
-    // --- this app, on the PC ---------------------------------------------------------
-    windows[0] = Step(
-        L4("Ce que fait l'application", "What this app does", "Qué hace la aplicación", "O que o aplicativo faz"),
-        L4("Tout se règle ici, sur le PC, avec une vraie souris et un vrai clavier, puis part sur la console par le serveur FTP d'Aurora. Le plugin recharge les réglages tout seul.\n"
-           "La console doit être allumée, dans Aurora, sur le même réseau que le PC.\n"
-           "Un seul fichier .exe, rien à installer. Avec portable.txt à côté, tout reste dans le dossier data.",
-           "Everything is set here, on the PC, with a real mouse and keyboard, then goes to the console through Aurora's FTP server. The plugin reloads the settings by itself.\n"
-           "The console must be on, in Aurora, on the same network as the PC.\n"
-           "A single .exe, nothing to install. With portable.txt next to it, everything stays in the data folder.",
-           "Todo se ajusta aquí, en el PC, con un ratón y un teclado de verdad, y luego va a la consola por el servidor FTP de Aurora. El plugin recarga los ajustes solo.\n"
-           "La consola debe estar encendida, en Aurora, en la misma red que el PC.\n"
-           "Un solo .exe, nada que instalar. Con portable.txt al lado, todo se queda en la carpeta data.",
-           "Tudo se ajusta aqui, no PC, com mouse e teclado de verdade, e depois vai para o console pelo servidor FTP do Aurora. O plugin recarrega as configurações sozinho.\n"
-           "O console precisa estar ligado, no Aurora, na mesma rede do PC.\n"
-           "Um único .exe, nada para instalar. Com portable.txt ao lado, tudo fica na pasta data."),
-        GA_SPLASH_BADGE);
-    windows[1] = Step(
-        L4("Se connecter à la console", "Connect to the console", "Conectar con la consola", "Conectar ao console"),
-        L4("L'application cherche la console toute seule sur le réseau, même si son adresse change.\n"
-           "Sinon : clique le texte d'état en bas à gauche, entre l'adresse IP de la console, Connecter. « Trouver ma console » liste les consoles du réseau.\n"
-           "Réglages d'Aurora par défaut : port 21, utilisateur et mot de passe xboxftp.",
-           "The app finds the console on the network by itself, even when its address changes.\n"
-           "Otherwise: click the status text at the bottom left, type the console's IP address, Connect. \"Find my console\" lists the consoles of the network.\n"
-           "Aurora's defaults: port 21, user and password xboxftp.",
-           "La aplicación busca la consola sola en la red, aunque cambie su dirección.\n"
-           "Si no: pulsa el texto de estado abajo a la izquierda, escribe la IP de la consola, Conectar. \"Buscar mi consola\" lista las consolas de la red.\n"
-           "Valores de Aurora por defecto: puerto 21, usuario y contraseña xboxftp.",
-           "O aplicativo procura o console sozinho na rede, mesmo se o endereço mudar.\n"
-           "Senão: clique no texto de estado embaixo à esquerda, digite o IP do console, Conectar. \"Encontrar meu console\" lista os consoles da rede.\n"
-           "Padrões do Aurora: porta 21, usuário e senha xboxftp."),
-        GA_BRAND_BADGE);
-    windows[2] = Step(
-        L4("Installer et réparer depuis le PC", "Install and repair from the PC", "Instalar y reparar desde el PC", "Instalar e reparar pelo PC"),
-        L4("Fichier > Installation et réparation : l'application vérifie le launch.ini de DashLaunch et installe le plugin et la Studio (dernière version de GitHub, ou un zip que tu choisis).\n"
-           "Les réglages de la console sont d'abord copiés sur le PC. La modification du launch.ini est montrée avant d'être faite (copie launch.ini.bak).\n"
-           "Un petit script Aurora ajoute la tuile de la Studio. Puis redémarrage et vérification du plugin.",
-           "File > Install & repair: the app checks DashLaunch's launch.ini and installs the plugin and the Studio (latest release from GitHub, or a zip you pick).\n"
-           "The console settings are copied to the PC first. The launch.ini change is shown before it is made (launch.ini.bak kept).\n"
-           "A small Aurora script adds the Studio's tile. Then a restart and a check of the plugin.",
-           "Archivo > Instalación y reparación: la aplicación revisa el launch.ini de DashLaunch e instala el plugin y la Studio (última versión de GitHub, o un zip que elijas).\n"
-           "Los ajustes de la consola se copian antes en el PC. El cambio del launch.ini se muestra antes de hacerse (copia launch.ini.bak).\n"
-           "Un pequeño script de Aurora añade el icono de la Studio. Luego reinicio y comprobación del plugin.",
-           "Arquivo > Instalação e reparo: o aplicativo verifica o launch.ini do DashLaunch e instala o plugin e a Studio (última versão do GitHub, ou um zip que você escolher).\n"
-           "As configurações do console são copiadas antes para o PC. A mudança do launch.ini é mostrada antes de ser feita (cópia launch.ini.bak).\n"
-           "Um pequeno script do Aurora adiciona o bloco da Studio. Depois reinício e verificação do plugin."),
-        GA_PG_GEAR);
-    windows[3] = Step(
-        L4("Modifier, puis Envoyer", "Edit, then Send", "Cambiar y luego Enviar", "Alterar e depois Enviar"),
-        L4("Chaque changement est gardé sur le PC tout de suite ; « Changements non envoyés » apparaît en bas.\n"
-           "Envoyer met les réglages sur la console. Recevoir charge ceux de la console.\n"
-           "L'envoi est sûr : fichier vérifié avant, relu après, ancienne version gardée (.bak). Si la console a changé entre-temps (F9, Studio console), l'application te demande lequel garder.",
-           "Every change is kept on the PC at once; \"Changes not sent\" appears at the bottom.\n"
-           "Send puts the settings on the console. Receive loads the console's.\n"
-           "Sending is safe: the file is checked first, read back after, and the old version kept (.bak). If the console changed in the meantime (F9, console Studio), the app asks which one to keep.",
-           "Cada cambio se guarda enseguida en el PC; abajo aparece \"Cambios sin enviar\".\n"
-           "Enviar pone los ajustes en la consola. Recibir carga los de la consola.\n"
-           "El envío es seguro: el archivo se revisa antes, se relee después y se guarda la versión anterior (.bak). Si la consola cambió mientras tanto (F9, Studio de la consola), la aplicación pregunta cuál conservar.",
-           "Cada mudança fica salva no PC na hora; embaixo aparece \"Alterações não enviadas\".\n"
-           "Enviar coloca as configurações no console. Receber carrega as do console.\n"
-           "O envio é seguro: o arquivo é verificado antes, relido depois, e a versão anterior fica guardada (.bak). Se o console mudou nesse meio-tempo (F9, Studio do console), o aplicativo pergunta qual manter."),
-        GA_K_ENTER);
-    windows[4] = Step(
-        L4("Touches et souris sur le PC", "Keys and mouse on the PC", "Teclas y ratón en el PC", "Teclas e mouse no PC"),
-        L4("Clique un bouton de la manette dans la grille, relâche toutes les touches, puis appuie sur la touche du clavier du PC.\n"
-           "C'est la touche physique qui compte : la même touche du clavier de la console reçoit la liaison, quelle que soit la disposition (AZERTY, QWERTY).\n"
-           "Souris avancé... (en bas) : sensibilité en visée, lissage, courbe. Mesurer et calibrer la souris se font sur la console.",
-           "Click a controller button in the grid, release every key, then press the key on the PC keyboard.\n"
-           "The physical key is what counts: the same key on the console's keyboard gets the binding, whatever the layout (AZERTY, QWERTY).\n"
-           "Mouse advanced... (bottom): aiming sensitivity, smoothing, curve. Measuring and calibrating the mouse are done on the console.",
-           "Pulsa un botón del mando en la cuadrícula, suelta todas las teclas y luego pulsa la tecla en el teclado del PC.\n"
-           "Cuenta la tecla física: la misma tecla del teclado de la consola recibe la asignación, sea cual sea la distribución (AZERTY, QWERTY).\n"
-           "Ratón avanzado... (abajo): sensibilidad al apuntar, suavizado, curva. Medir y calibrar el ratón se hacen en la consola.",
-           "Clique num botão do controle na grade, solte todas as teclas e aperte a tecla no teclado do PC.\n"
-           "O que conta é a tecla física: a mesma tecla do teclado do console recebe a atribuição, seja qual for o layout (AZERTY, QWERTY).\n"
-           "Mouse avançado... (embaixo): sensibilidade na mira, suavização, curva. Medir e calibrar o mouse se faz no console."),
-        GA_K_Q, GA_K_W, GA_K_E);
-    windows[5] = Step(
-        L4("Appareils de ce PC", "Devices of this PC", "Dispositivos de este PC", "Dispositivos deste PC"),
-        L4("Un clavier ou une souris que la console n'affiche pas encore peut être branché sur le PC.\n"
-           "Si c'est le même modèle que sur la console, dis-le une fois : il se règle ici et ses réglages partent sous son identifiant (VID:PID).\n"
-           "« Non » : rien sur cet appareil n'est envoyé à la console. (Fichier > Périphériques du PC)",
-           "A keyboard or mouse the console does not show yet can be plugged into the PC.\n"
-           "If it is the same model as on the console, say so once: it is set up here and its settings go out under its id (VID:PID).\n"
-           "\"No\": nothing about this device is sent to the console. (File > Devices of this PC)",
-           "Un teclado o ratón que la consola aún no muestra puede conectarse al PC.\n"
-           "Si es el mismo modelo que en la consola, indícalo una vez: se ajusta aquí y sus ajustes se envían con su identificador (VID:PID).\n"
-           "\"No\": nada de este dispositivo se envía a la consola. (Archivo > Dispositivos del PC)",
-           "Um teclado ou mouse que o console ainda não mostra pode ser conectado ao PC.\n"
-           "Se for o mesmo modelo do console, diga uma vez: ele é ajustado aqui e as configurações vão com o seu identificador (VID:PID).\n"
-           "\"Não\": nada deste dispositivo é enviado ao console. (Arquivo > Dispositivos do PC)"),
-        GA_ICON_KB, GA_ICON_MS);
-    windows[6] = Step(
-        L4("Jeux, jaquettes et profils", "Games, covers and profiles", "Juegos, carátulas y perfiles", "Jogos, capas e perfis"),
-        L4("La page Profils de jeux lit les jeux et les jaquettes d'Aurora sur la console.\n"
-           "Choisis un jeu pour lui donner son profil.\n"
-           "Visée directe du jeu... (en bas) : caméra du jeu, import d'une ligne de Xenia Camera Finder.\n"
-           "Fichier > Exporter le profil du jeu / Importer un profil de jeu : un fichier .json pour le partager.",
-           "The Game profiles page reads Aurora's games and covers on the console.\n"
-           "Pick a game to give it its profile.\n"
-           "Game direct aim... (bottom): the game's camera, import of a Xenia Camera Finder line.\n"
-           "File > Export the game's profile / Import a game profile: a .json file to share it.",
-           "La página Perfiles de juegos lee los juegos y carátulas de Aurora en la consola.\n"
-           "Elige un juego para darle su perfil.\n"
-           "Apuntado directo del juego... (abajo): cámara del juego, importar una línea de Xenia Camera Finder.\n"
-           "Archivo > Exportar el perfil del juego / Importar un perfil de juego: un archivo .json para compartirlo.",
-           "A página Perfis de jogos lê os jogos e as capas do Aurora no console.\n"
-           "Escolha um jogo para dar a ele seu perfil.\n"
-           "Mira direta do jogo... (embaixo): câmera do jogo, importar uma linha do Xenia Camera Finder.\n"
-           "Arquivo > Exportar o perfil do jogo / Importar um perfil de jogo: um arquivo .json para compartilhar."),
-        GA_COVER_FRAME_F);
-    windows[7] = Step(
-        L4("Journaux, options et raccourcis", "Logs, options and shortcuts", "Registros, opciones y atajos", "Registros, opções e atalhos"),
-        L4("Journaux : les quatre journaux de la console, et un zip à envoyer en cas de souci.\n"
-           "Avancé : les interrupteurs du plugin. Fichier : ouvrir ou sauver un X360Remap.json.\n"
-           "Raccourcis : le tableau complet des touches en jeu. F11 : plein écran.\n"
-           "Page Soutenir : recherche des nouvelles versions sur GitHub (désactivée par défaut).",
-           "Logs: the four console logs, and a zip to send when something goes wrong.\n"
-           "Advanced: the plugin's switches. File: open or save an X360Remap.json.\n"
-           "Shortcuts: the full table of in-game keys. F11: full screen.\n"
-           "Support page: looks for new releases on GitHub (off by default).",
-           "Registros: los cuatro registros de la consola, y un zip para enviar si algo falla.\n"
-           "Avanzado: los interruptores del plugin. Archivo: abrir o guardar un X360Remap.json.\n"
-           "Atajos: la tabla completa de teclas en el juego. F11: pantalla completa.\n"
-           "Página Apoyar: busca nuevas versiones en GitHub (desactivado por defecto).",
-           "Registros: os quatro registros do console, e um zip para enviar se algo der errado.\n"
-           "Avançado: os interruptores do plugin. Arquivo: abrir ou salvar um X360Remap.json.\n"
-           "Atalhos: a tabela completa das teclas no jogo. F11: tela cheia.\n"
-           "Página Apoiar: procura novas versões no GitHub (desligado por padrão)."),
-        GA_K_F11);
+    Column(0, x0, top, colW, colH, GA_SPLASH_BADGE,
+           L4("Jouer sur PC", "Play on the PC", "Jugar en el PC", "Jogar no PC"),
+           L4("Xenia, clavier et souris du PC", "Xenia, the PC's keyboard and mouse", "Xenia, teclado y ratón del PC", "Xenia, teclado e mouse do PC"),
+           pc, 4, tab);
+    Column(1, x0 + colW + gap, top, colW, colH, GA_PAD_FRONT,
+           L4("Jouer sur la console", "Play on the console", "Jugar en la consola", "Jogar no console"),
+           L4("Réglé ici, envoyé à la console", "Set up here, sent to the console", "Ajustado aquí, enviado a la consola", "Ajustado aqui, enviado ao console"),
+           console, 4, tab);
+    Column(2, x0 + 2 * (colW + gap), top, colW, colH, GA_PG_GEAR,
+           L4("Installer la console", "Set up the console", "Preparar la consola", "Preparar o console"),
+           L4("Une seule fois, depuis ce PC", "Once, from this PC", "Una sola vez, desde este PC", "Uma vez, a partir deste PC"),
+           setup, 4, tab);
 
-    GlossyGuideModel gm;
-    gm.guideName[0] = L4("Studio console", "Console Studio", "Studio de la consola", "Studio do console");
-    gm.guideName[1] = L4("Application Windows", "Windows app", "Aplicación Windows", "Aplicativo Windows");
-    gm.intro[0] = L4("Sur la télé, avec la console", "On the TV, with the console", "En la tele, con la consola", "Na TV, com o console");
-    gm.intro[1] = L4("Sur le PC, envoyé à la console", "On the PC, sent to the console", "En el PC, enviado a la consola", "No PC, enviado ao console");
-    gm.steps[0] = console;  gm.stepCount[0] = 8;
-    gm.steps[1] = windows;  gm.stepCount[1] = 8;
-    gm.prevLabel = L4("Précédent", "Previous", "Anterior", "Anterior");
-    gm.nextLabel = L4("Suivant", "Next", "Siguiente", "Próximo");
-    gm.guide = s_guide;
-    gm.step = s_step;
-    DrawUiGlossyGuide(gm, tab, w, h);
-    s_guide = gm.guide;
-    s_step = gm.step;
+    // In-game keys, both sides
+    const float sy = top + colH + 14.0f, sh = 108.0f, sw = 3 * colW + 2 * gap;
+    Card(x0, sy, sw, sh);
+    struct Key { int pic; const char* cap; const char* what; };
+    const Key pcKeys[] = {
+        { GA_K_F12, "F12", L4("visée", "aim", "apuntar", "mira") },
+        { GA_K_F8, "F8", L4("surcouche", "overlay", "superposición", "sobreposição") },
+        { GA_K_F10, "F10", L4("arrêter", "stop", "detener", "parar") },
+    };
+    const Key conKeys[] = {
+        { GA_KP_BACK_S, "BACK", nullptr }, { GA_KP_START_S, "START", L4("liaison rapide", "quick bind", "asignación rápida", "atribuição rápida") },
+        { GA_K_F9, "F9", L4("garder le profil", "save the profile", "guardar el perfil", "salvar o perfil") },
+        { GA_K_F12, "F12", L4("caméra (maintenir)", "camera (hold)", "cámara (mantener)", "câmera (segurar)") },
+        { -1, L4("Win+Maj+X", "Win+Shift+X", "Win+Mayús+X", "Win+Shift+X"), L4("pause", "pause", "pausa", "pausa") },
+    };
+    const Key* rows[2] = { pcKeys, conKeys };
+    const int counts[2] = { 3, 5 };
+    const char* rowName[2] = { L4("EN JEU SUR PC", "IN GAME ON PC", "EN JUEGO EN PC", "NO JOGO NO PC"),
+                               L4("EN JEU SUR CONSOLE", "IN GAME ON CONSOLE", "EN JUEGO EN CONSOLA", "NO JOGO NO CONSOLE") };
+    for (int r = 0; r < 2; r++) {
+        const float cy = sy + 30.0f + r * 48.0f;
+        Txt(g_fontGCaps, 14.0f, x0 + 22.0f, cy - 9.0f, kTxt3, rowName[r]);
+        float kx = x0 + 200.0f;
+        for (int i = 0; i < counts[r]; i++) {
+            kx += KeyCap(rows[r][i].pic, rows[r][i].cap, kx, cy) + 6.0f;
+            if (rows[r][i].what) {
+                kx += Txt(g_fontGBody, 16.0f, kx + 2.0f, cy - 10.0f, kTxt2, rows[r][i].what) + 26.0f;
+            }
+        }
+    }
 }

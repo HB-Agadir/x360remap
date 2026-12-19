@@ -11,4 +11,6 @@ bool StudioShowWelcome(int destination) { return destination < 1 || destination 
 
 bool StudioListPcDevice(int destination, int answer) { return answer == 1 || destination == 2 || destination == 3; }
 
+bool StudioAskShare(int shareLines, bool welcomeShown, bool offline) { return shareLines == 0 && !welcomeShown && !offline; }
+
 bool StudioAutoWizard(int destination, bool noConsoleAddress) { return noConsoleAddress && (destination == 1 || destination == 3); }

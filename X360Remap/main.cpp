@@ -22,12 +22,16 @@
 #include "mouse_calibration.h" // ReadSignedField : lecture des champs aux offsets appris par calibration
 #include "lang.h" // FR/EN pour les notifications XNotifyUI - meme fichier de langue que application/i18n.h
 // Plugin version: log header and X360Remap_status.json (CONTRACT.md).
-#define X360REMAP_VERSION "1.4.2-pre"
+#define X360REMAP_VERSION "1.4.3"
 #include "known_controllers.h" // controllers known in advance (SDL GameControllerDB)
 #include "hud_layout.h"
 #include "hud_font.h"
 #include "hud_art.h"
 #include "log_report.h" // problem report: which log lines are real problems (2026-11-30)
+#include "usb_port_map.h" // USB port map learned at every plug (2026-12-03)
+#include "usb_zone.h"     // players by zone: front / rear ports (2026-12-04)
+#include "install_path.h" // working folder where X360Remap is installed (2026-12-03)
+#include "console_model.h" // Fat / Slim / E from the SMC (2026-12-03)
 #include "camera_learn.h" // v1.2.1: camera auto-detection for direct aim (pure logic, tested with g++)
 
 Detour HidAddDeviceDetour;
@@ -192,6 +196,10 @@ static volatile bool g_studioDriveResolved = false;
 // whole console within ~40 s of opening the Studio (HB, 2026-10-29/30). The
 // log, settings and lists (rare writes) still go through it.
 static volatile bool g_studioDriveIsOwnLink = false;
+// input_state.json only on the hard drive (2026-12-03, HB: jerky mouse in the Studio with the
+// folder on a USB stick: ~60 rewrites a second while the Studio is open stall the polling
+// thread there). The Studio reads the same JSON from memory (PublishLiveInput).
+static volatile bool g_inputStateFileOk = false;
 enum { STORAGE_PASS_BOOT = 0, STORAGE_PASS_RETRY = 1, STORAGE_PASS_FINAL = 2 };
 
 static void MountOwnHddLink() {
@@ -208,6 +216,19 @@ static void MountOwnHddLink() {
 // "Usb0:" does not exist in the system namespace; the Studio itself reaches the stick
 // through \Device\Mass0 (XexUtils MountUsb, confirmed). Our own links to the USB mass
 // storage devices, under names nobody else uses, like X360R: above.
+// Where this plugin was loaded from (DllMain). USB stick or internal memory: the working
+// folder is <its folder>\X360RemapStudio through our own link "X360UI:", and nothing is
+// created on the hard drive (2026-12-03, HB). Hard drive / unknown: the rules below.
+static InstallPlace g_home = { INSTALL_UNKNOWN, "" };
+static char g_homePath[160] = "";
+
+static void MountHomeLink() {
+	STRING link = {}, device = {};
+	RtlInitAnsiString(&link, "\\System??\\X360UI:");
+	RtlInitAnsiString(&device, g_home.base);
+	ObCreateSymbolicLink(&link, &device);   // fails harmlessly if it exists
+}
+
 static void MountOwnUsbLinks() {
 	static const char* const kLinks[3][2] = {
 		{ "\\System??\\X360U0:", "\\Device\\Mass0\\" },
@@ -240,6 +261,7 @@ static bool TryStudioDrive(const char* drive, bool create) {
 	MemoryBarrier();
 	g_studioDriveResolved = true;
 	g_studioDriveIsOwnLink = (strcmp(tmp, "X360R:") == 0);
+	g_inputStateFileOk = (strcmp(tmp, "HDD:") == 0 || strcmp(tmp, "Hdd1:") == 0);
 	return true;
 }
 
@@ -251,8 +273,18 @@ static bool ResolveStudioDrive(int pass) {
 	static const char* kHdd[] = { "HDD:", "Hdd1:" };
 	static const char* kFallback[] = { "OnBoardMU:", "INTUSB:", "Usb0:", "X360U0:", "X360U1:", "X360U2:" };
 	const int kFallbackCount = (int)(sizeof(kFallback) / sizeof(kFallback[0]));
+	const bool homeElsewhere = g_home.kind == INSTALL_USB || g_home.kind == INSTALL_OTHER;
+	if (homeElsewhere) {
+		// Links from the polling thread only, like the USB ones below.
+		if (pass == STORAGE_PASS_BOOT) return false;
+		MountHomeLink();
+		if (TryStudioDrive("X360UI:", true)) return true;
+		if (pass != STORAGE_PASS_FINAL) return false;
+		// Install folder still not writable after 60 s: the search below, without
+		// ever creating a folder on the hard drive.
+	}
 	for (int i = 0; i < 2; i++)
-		if (TryStudioDrive(kHdd[i], true)) return true;
+		if (TryStudioDrive(kHdd[i], !homeElsewhere)) return true;
 	// No hard drive yet: the USB stick may hold the folder (issue #8). From the polling
 	// thread only, never in DllMain, like X360R: (nothing new at load time).
 	if (pass != STORAGE_PASS_BOOT) MountOwnUsbLinks();
@@ -283,11 +315,16 @@ static bool ResolveStudioDrive(int pass) {
 		if (GetFileAttributesA(probe) != INVALID_FILE_ATTRIBUTES && TryStudioDrive(kFallback[i], false))
 			return true;
 	}
-	for (int i = 0; i < kFallbackCount; i++)
-		if (TryStudioDrive(kFallback[i], false)) return true;
-	if (pass == STORAGE_PASS_FINAL)
+	// A folder WITHOUT X360Remap.json only at the final pass (2026-12-03, HB: fresh install on a
+	// front USB stick, console with a hard drive). "HDD:" is not ready yet at the first retry;
+	// taking the stick's empty folder then split the two: the Studio uses the hard drive whenever
+	// there is one, so its settings never reached the plugin ("plugin not loaded" band).
+	if (pass == STORAGE_PASS_FINAL) {
+		for (int i = 0; i < kFallbackCount; i++)
+			if (TryStudioDrive(kFallback[i], false)) return true;
 		for (int i = 0; i < kFallbackCount; i++)
 			if (TryStudioDrive(kFallback[i], true)) return true;
+	}
 	return false;
 }
 
@@ -338,6 +375,10 @@ static bool LoadMappingsForUpdateStudio() {
 // acceptable for a diagnostic log).
 #define LOG_BUFFER_SIZE 8192
 char g_logBuffer[LOG_BUFFER_SIZE];
+// The last log lines, kept in memory for the Studio's problem report (2026-12-03).
+#define LOG_TAIL_SIZE 16384
+static char g_logTail[LOG_TAIL_SIZE];
+static volatile LONG g_logTailPos = 0;
 volatile int g_logBufferLen = 0;
 
 // Demande de flush immediat depuis un contexte qui n'a PAS le droit d'appeler
@@ -392,6 +433,13 @@ volatile bool g_inputTrace = false;
 // swapped at read time (g_displacedPad). Merged (1.3, opt-in): pad + keyboard /
 // mouse = ONE player. Scroll Lock switches in game; players_merged.txt keeps it.
 volatile bool g_playersSeparate = true;
+// Swapped players (2026-12-18, HB): Win+Shift+S makes the pad player 1 and the keyboard / mouse
+// player 2, both still playing; the same keys put them back. players_pad_first.txt keeps it.
+// Separate players only (the keys switch merged players back to separate).
+volatile bool g_padFirst = false;
+// Keyboard / mouse players (PollPlayerGestures): players_one_kbm.txt turns the gesture off.
+volatile bool g_oneKbmPlayer = false;
+volatile unsigned char g_smcType = 0;   // SMC 0x12 byte 1 (console_model.h), read once at boot
 // Test switch (2026-10-23, freeze when HB's 0079:0006 pad is plugged in, only
 // with the plugin loaded): disable_generic_hid.txt = every HID interface that
 // is not a boot mouse / keyboard goes straight to the console's own driver,
@@ -576,6 +624,13 @@ void FileLog(const char* fmt, ...) {
 			dbgLine[i] = (line[i] == ' ') ? '_' : line[i];
 		dbgLine[n] = '\0';
 		SafeDbgPrint("X360Remap_LOG:%s\n", dbgLine);
+	}
+
+	// Log ring the Studio reads from memory (LiveInputBlock.logTail), heartbeats left out.
+	if (!strstr(line, "Heartbeat polling: alive")) {
+		const LONG at = InterlockedExchangeAdd(&g_logTailPos, lineLen + 1);
+		for (int i = 0; i <= lineLen; i++)
+			g_logTail[(DWORD)(at + i) % LOG_TAIL_SIZE] = i < lineLen ? line[i] : '\n';
 	}
 
 	int len = g_logBufferLen;
@@ -1458,6 +1513,14 @@ static void LoadPlayersMode() {
 	g_playersSeparate = !in.is_open();
 	if (in.is_open()) in.close();
 	FileLog("Players mode: %hs", g_playersSeparate ? "separate, keyboard / mouse = player 1 (default)" : "merged (players_merged.txt)");
+	StudioPath(path, sizeof(path), "players_pad_first.txt");
+	std::ifstream padFirst(path, std::ios::binary);
+	g_padFirst = padFirst.is_open();
+	if (g_padFirst) FileLog("Players swapped: controller = player 1, keyboard / mouse = player 2 (players_pad_first.txt)");
+	StudioPath(path, sizeof(path), "players_one_kbm.txt");
+	std::ifstream one(path, std::ios::binary);
+	g_oneKbmPlayer = one.is_open();
+	FileLog("Keyboards / mice: %hs", g_oneKbmPlayer ? "all one player, gesture off (players_one_kbm.txt)" : "one player, a second set can split with the gesture (default)");
 }
 
 // draw_mode 2 test log, every 10 s while it draws or is refused.
@@ -1869,6 +1932,9 @@ enum InitState
 	INIT_SET_CONFIGURATION,
 	INIT_GET_HID_DESCRIPTOR,
 	INIT_GET_REPORT_DESCRIPTOR,
+	INIT_DS4_CALIBRATION,   // DualShock 4 wake-up, see Ds4NeedsWake
+	INIT_DS4_PAIRING,
+	INIT_DS4_LIGHTBAR,
 	INIT_DONE,
 	INIT_FAILED
 };
@@ -2294,6 +2360,11 @@ struct Controller {
 	// first.
 	bool ownsXamBinding;
 	int  xamBindIndex;
+	// Players by zone (2026-12-04): the port this keyboard / mouse sits on, known ~1 s after the
+	// plug (PollUsbPortMap). 0 = not known yet; port1 = c*8+p+1, zone1 = UZ_FRONT/UZ_REAR + 1.
+	uint8_t port1, zone1;
+	DWORD plugTick, gestureSince;   // PollPlayerGestures: when it was plugged, since when the gesture is held
+	bool gestureDone;
 
 	// --- Live input snapshot for the config assistant (application.xex) ---
 	// Plain fields, written from the raw USB completion-callback context
@@ -2306,6 +2377,7 @@ struct Controller {
 	// the USB device itself.
 	volatile uint8_t lastKeyCode;
 	volatile uint8_t lastModifiers;   // HID modifier byte (Ctrl/Shift/Alt/Win), for the Win+Shift+X switch
+	uint8_t typedPrev[6];             // keys of the last report, so only NEW presses go to the Studio's key queue
 	volatile uint8_t lastMouseButtonIdx;
 	// Full raw button bitmask (bit0=left/bit1=right/bit2=middle/... per HID
 	// boot-mouse convention), added 2026-08-01 for application.xex's mouse
@@ -2478,6 +2550,12 @@ volatile DWORD    g_realPadTick = 0;
 // its place. Written where player 1 is read, played back on the keyboard / mouse
 // slot (which becomes that pad's player).
 XINPUT_GAMEPAD    g_displacedPad;
+// Swapped players with the keyboard / mouse on slot 0 (g_padFirst): that slot plays the pad, and
+// the pad's slot plays the keyboard / mouse input saved here. g_swapPadCtx: our USB pad's device
+// context, 0 = an original controller.
+XINPUT_GAMEPAD    g_swapKbm;
+volatile DWORD    g_swapKbmTick = 0;
+volatile DWORD    g_swapPadCtx = 0;
 
 // Merged players (see g_playersSeparate). Set while the real-controller
 // branch of XInputdReadStateHook reads the keyboard / mouse slot itself.
@@ -3123,7 +3201,11 @@ static bool LearnHoldAndFilter(CamCandidate* c, size_t* n, int32_t rx, int32_t r
 	LearnRebase(c, *n);
 	if (!LearnWait(expect == 0 ? 250 : LEARN_WINDOW_MS)) return false;
 	LearnReadCandidates(c, *n, g_learnNow);
+	const size_t before = *n;
 	*n = CamFilter(c, *n, g_learnNow, expect, lim);
+	// M1 (1.4.3 plan): which move empties the list.
+	LearnLog("  %hs %hs: %u -> %u", ry ? "pitch" : "yaw", expect > 0 ? "push +" : expect < 0 ? "push -" : "stop",
+		(unsigned int)before, (unsigned int)*n);
 	return true;
 }
 
@@ -3137,9 +3219,10 @@ static bool LearnVerifyRound(CamCandidate* c, size_t* n, int32_t rx, int32_t ry,
 	return true;
 }
 
-// Keep test (see CamFilterKeeps): one push each way, each followed by a long
+// Keep test (see CamMarkKeeps): one push each way, each followed by a long
 // rest. A value the game brings back by itself (Rogue Warrior: a bone of the
-// player's body) is dropped, the camera keeps its new angle.
+// player's body) is ranked last, not dropped: many games recentre the real
+// camera too (A3, 2026-12-07). *n is not changed.
 static bool LearnKeepRound(CamCandidate* c, size_t* n, int32_t rx, int32_t ry, const CamLearnLimits& lim) {
 	for (int dir = 1; dir >= -1 && *n > 0; dir -= 2) {
 		LearnStick(0, 0);
@@ -3151,7 +3234,8 @@ static bool LearnKeepRound(CamCandidate* c, size_t* n, int32_t rx, int32_t ry, c
 		LearnStick(0, 0);
 		if (!LearnWait(CAM_KEEP_REST_MS)) return false;
 		LearnReadCandidates(c, *n, g_learnNow);
-		*n = CamFilterKeeps(c, *n, g_learnPushed, g_learnNow, dir, lim);
+		const size_t kept = CamMarkKeeps(c, *n, g_learnPushed, g_learnNow, dir, lim);
+		LearnLog("  keep test %hs: %u of %u held", dir > 0 ? "push +" : "push -", (unsigned int)kept, (unsigned int)*n);
 	}
 	return true;
 }
@@ -3296,10 +3380,11 @@ static size_t LearnSearchAxis(bool vertical, const CamLearnLimits& lim, bool* ab
 			(int)g_learnStatScan, (int)g_learnStatChecked, (int)n);   // live counters
 	}
 	if (n > 0) {
-		const size_t before = n;
+		for (size_t i = 0; i < n; i++) g_learnCand[i].springs = 0;
 		if (!LearnKeepRound(g_learnCand, &n, rx, ry, lim)) { *aborted = true; return 0; }
-		LearnLog("%hs: %u candidate(s) kept their position after a rest, %u went back by themselves", axis,
-			(unsigned int)n, (unsigned int)(before - n));
+		size_t back = 0;
+		for (size_t i = 0; i < n; i++) back += g_learnCand[i].springs;
+		LearnLog("%hs: %u candidate(s) went back by themselves after a rest (ranked last, kept)", axis, (unsigned int)back);
 	}
 	if (n == 0) return 0;
 	// Lessons from the PC tool (2026-10-08, see camera_learn.h): drop the
@@ -3315,55 +3400,66 @@ static size_t LearnSearchAxis(bool vertical, const CamLearnLimits& lim, bool* ab
 	if (!LearnWriteTest(g_learnCand, n)) { *aborted = true; return 0; }
 	CamRank(g_learnCand, n);
 	for (size_t i = 0; i < n && i < 24; i++)
-		LearnLog("%hs: #%u %08x%hs delta=%d/1000 hits=%d persistent=%d followers=%d", axis, (unsigned int)i,
+		LearnLog("%hs: #%u %08x%hs delta=%d/1000 hits=%d persistent=%d followers=%d springs=%d", axis, (unsigned int)i,
 			(unsigned int)g_learnCand[i].addr,
 			(g_learnCand[i].addr >= g_learnImageBase && g_learnCand[i].addr < g_learnImageBase + g_learnImageSize) ? " (exe)" : " (heap)",
 			(int)(g_learnCand[i].firstDelta * 1000.0f), (int)g_learnCand[i].hits,
-			(int)g_learnCand[i].persistent, (int)g_learnCand[i].followers);
+			(int)g_learnCand[i].persistent, (int)g_learnCand[i].followers, (int)g_learnCand[i].springs);
 	LearnLog("%hs: done in %u ms", axis, (unsigned int)(GetTickCount() - t0));
 	return n;
 }
 
-// Pitch next to the yaw first (most engines keep them side by side).
-// *range gets the values seen (minSeen / maxSeen) for the unit guess.
-static uint32_t LearnFindPitchNear(uint32_t yawAddr, int8_t* signY, CamCandidate* range, const CamLearnLimits& lim, bool* aborted) {
+// Pitch next to the yaw first (most engines keep them side by side; the v1.3 line
+// that worked for Rogue Warrior had it at yaw + 4). Rogue Warrior 2026-12-07: the
+// old timed filters (200 ms push, then an 80 ms window) found 0 here - a pitch at
+// its limit, or one that reaches it within 200 ms, never changes in the window.
+// Now: one push up, one down, one sideways, each read after it settles; values
+// that follow up/down and not the yaw come first. The screen check and the player
+// decide among all 8 neighbours. Returns how many were put in out[8].
+static size_t LearnPitchNeighbours(uint32_t yawAddr, CamUnit unit, CamCandidate* out, bool* aborted) {
 	*aborted = false;
-	static const int offs[8] = { -4, 4, -8, 8, -12, 12, -16, 16 };
-	CamCandidate c[8];
-	size_t n = 0;
-	for (int i = 0; i < 8; i++) {
-		float v;
-		if (!LearnReadFloat(yawAddr + offs[i], &v)) continue;
-		memset(&c[n], 0, sizeof(c[n]));
-		c[n].addr = yawAddr + offs[i];
-		c[n].last = v;
-		n++;
-	}
-	LearnStick(0, LEARN_STICK);
-	if (!LearnWait(200)) { *aborted = true; return 0; }
-	LearnRebase(c, n);
-	if (!LearnWait(LEARN_WINDOW_MS)) { *aborted = true; return 0; }
-	LearnReadCandidates(c, n, g_learnNow);
-	n = CamEstablish(c, n, g_learnNow, lim);
-	if (!LearnHoldAndFilter(c, &n, 0, -LEARN_STICK, -1, lim)) { *aborted = true; return 0; }
-	if (!LearnHoldAndFilter(c, &n, 0, 0, 0, lim)) { *aborted = true; return 0; }
-	for (int r = 0; r < 2 && n > 0; r++)
-		if (!LearnVerifyRound(c, &n, 0, LEARN_STICK, lim)) { *aborted = true; return 0; }
-	if (n > 0 && !LearnKeepRound(c, &n, 0, LEARN_STICK, lim)) { *aborted = true; return 0; }
+	static const int offs[8] = { 4, -4, 8, -8, 12, -12, 16, -16 };
+	float a0[8], a1[8], a2[8], a3[8];
+	bool ok[8];
+	for (int i = 0; i < 8; i++) ok[i] = LearnReadFloat(yawAddr + offs[i], &a0[i]);
+	if (!LearnPush(0, LEARN_STICK)) { *aborted = true; return 0; }
+	for (int i = 0; i < 8; i++) ok[i] = ok[i] && LearnReadFloat(yawAddr + offs[i], &a1[i]);
+	if (!LearnPush(0, -LEARN_STICK)) { *aborted = true; return 0; }
+	for (int i = 0; i < 8; i++) ok[i] = ok[i] && LearnReadFloat(yawAddr + offs[i], &a2[i]);
+	if (!LearnPush(LEARN_STICK, 0)) { *aborted = true; return 0; }
+	for (int i = 0; i < 8; i++) ok[i] = ok[i] && LearnReadFloat(yawAddr + offs[i], &a3[i]);
 	LearnStick(0, 0);
-	if (n == 0) return 0;
-	CamRank(c, n);
-	*signY = c[0].sign;
-	range->minSeen = c[0].minSeen;
-	range->maxSeen = c[0].maxSeen;
-	return c[0].addr;
+	size_t n = 0;
+	for (int pass = 0; pass < 2; pass++)
+		for (int i = 0; i < 8; i++) {
+			if (!ok[i] || !(a0[i] > -100000.0f && a0[i] < 100000.0f)) continue;
+			const float up = a1[i] - a0[i], down = a2[i] - a1[i], side = a3[i] - a2[i];
+			const float au = up < 0 ? -up : up, ad = down < 0 ? -down : down, as = side < 0 ? -side : side;
+			const float moved = au + ad;
+			// up and down must not push it the same way (drift), and the yaw push must move it less
+			const bool follows = moved > 0.0001f && !(au > 0.0001f && ad > 0.0001f && (up > 0) == (down > 0)) && as * 2.0f < moved;
+			if ((pass == 0) != follows) continue;
+			CamCandidate& c = out[n++];
+			memset(&c, 0, sizeof(c));
+			c.addr = yawAddr + offs[i];
+			c.sign = (int8_t)((au >= ad ? up > 0 : down < 0) ? 1 : -1);
+			c.persistent = follows ? 1 : 0;
+			c.firstDelta = (float)c.sign * (unit == CAM_UNIT_RADIANS ? 0.1f : 10.0f);   // only its sign and unit matter
+			float lo = a0[i], hi = a0[i];
+			const float vs[3] = { a1[i], a2[i], a3[i] };
+			for (int k = 0; k < 3; k++) { if (vs[k] < lo) lo = vs[k]; if (vs[k] > hi) hi = vs[k]; }
+			c.minSeen = lo; c.maxSeen = hi;
+			LearnLog("  near %08x (yaw %+d): up %d, down %d, side %d (/1000)%hs", (unsigned int)c.addr, offs[i],
+				(int)(up * 1000.0f), (int)(down * 1000.0f), (int)(side * 1000.0f), follows ? " follows up/down" : "");
+		}
+	return n;
 }
 
 // A system message box, at the player's pace (HB, 2026-10-30: notifications
 // were too fast to read). Learning thread only: never XAM from the input path.
 // Returns the button pressed, -1 = closed or game left, -2 = could not open.
-// Backspace only cancels once the box is closed: the box owns its statics
-// until XAM completes it.
+// Backspace or a timeout cancels the box (XCancelOverlapped), then waits for XAM
+// to complete it: the box owns its statics until then.
 static int LearnBox(const wchar_t* text, int count, NotifyStrId b0, NotifyStrId b1, NotifyStrId b2) {
 	static MESSAGEBOX_RESULT s_result;
 	static XOVERLAPPED s_overlapped;
@@ -3384,8 +3480,17 @@ static int LearnBox(const wchar_t* text, int count, NotifyStrId b0, NotifyStrId 
 		LearnLog("message box refused: %08x", (unsigned int)hr);
 		return -2;
 	}
+	// Rogue Warrior 2026-12-07: a box that never completed held the search for an hour,
+	// the test camera ate the mouse (right stick dead). Backspace or 90 s cancels it.
+	const DWORD shown = GetTickCount();
 	while (!XHasOverlappedIoCompleted(&s_overlapped)) {
 		if (g_lastTitleId != g_learnTitle) return -1;
+		if (g_learnAbort || (GetTickCount() - shown) > 90000) {
+			LearnLog("message box %hs - search stopped", g_learnAbort ? "canceled" : "not answered in 90 s");
+			XCancelOverlapped(&s_overlapped);
+			for (int i = 0; i < 20 && !XHasOverlappedIoCompleted(&s_overlapped); i++) Sleep(100);
+			return -1;
+		}
 		Sleep(100);
 	}
 	return s_overlapped.InternalLow == ERROR_SUCCESS ? (int)s_result.dwButtonPressed : -1;
@@ -3469,7 +3574,7 @@ static bool LearnGrabFrame(uint8_t* grey) {
 
 // Writes delta into addr, compares the pictures, writes it back.
 // 1 = the view turned, 0 = no, -1 = cannot tell (or no picture).
-// excess / backExcess (optional): turned - noise and back - noise, for CamScreenStandout;
+// excess / backExcess (optional): turned - noise and back - noise, for the ranking;
 // left at -1 when there was no picture.
 static int LearnScreenConfirm(uint32_t addr, float delta, float* excess = NULL, float* backExcess = NULL) {
 	if (excess) *excess = -1.0f;
@@ -3503,16 +3608,19 @@ static int LearnScreenConfirm(uint32_t addr, float delta, float* excess = NULL, 
 	return CamScreenVerdict(noise, turned, back);
 }
 
-// Picks this axis' camera among the ranked candidates: on the screen first
-// (values the game keeps, or that others follow, first; 12 at least, 24 at
-// most), then the player for the ones the picture could not decide.
+// Picks this axis' camera among the ranked candidates (values the game keeps, or
+// that others follow, first; 12 at least, 24 at most). A3 (2026-12-07): the screen
+// check only RANKS them now - the clearest picture change is tried first - and
+// the player always has the last word, as in v1.3 (which found Metro 2033, Rogue
+// Warrior and 12 games for rgdshock). The automatic verdict dropped real cameras
+// whose picture changed little, and accepted values that only moved the weapon.
 // test = the line tried while the player moves the mouse (the axis is filled
 // in here). 1 = chosen, 0 = none, -1 = canceled.
 static int LearnConfirmAxis(const CamCandidate* cand, size_t n, bool vertical, const LearnedCamera& test,
                             CamCandidate* chosen) {
-	static CamCandidate order[24], unsure[4];
-	static float bestEx[24], bestBack[24], bestDelta[24];   // each candidate's clearest picture change
-	size_t no = 0, nu = 0, likely = 0;
+	static CamCandidate order[24];
+	static float score[24];   // 1000 + change = turned twice on the screen, else the clearest change seen
+	size_t no = 0, likely = 0;
 	for (size_t i = 0; i < n; i++) if (cand[i].persistent || cand[i].followers) likely++;
 	const size_t limit = n < 24 ? n : 24;
 	const size_t want = likely > 12 ? likely : 12;
@@ -3522,9 +3630,9 @@ static int LearnConfirmAxis(const CamCandidate* cand, size_t n, bool vertical, c
 	LearnNotify(STR_LEARN_AUTO_CHECK);
 	LearnStick(0, 0);
 	if (!LearnWait(800)) return -1;
+	size_t m = 0;   // candidates kept for the player, compacted into order[]
 	for (size_t k = 0; k < no; k++) {
-		const CamCandidate& c = order[k];
-		bestEx[k] = -1.0f; bestBack[k] = 0.0f; bestDelta[k] = 0.0f;
+		const CamCandidate c = order[k];
 		// Guard and write size: the pitch-only rule is left out on purpose - a radian game's
 		// non-angle value past 1.75 would pass as degrees (review 2026-11-22).
 		const CamUnit unit = CamGuessUnitSeen(c, false, c.firstDelta * (1000.0f / (float)LEARN_WINDOW_MS) * 0.22f, 0);
@@ -3536,77 +3644,60 @@ static int LearnConfirmAxis(const CamCandidate* cand, size_t n, bool vertical, c
 		float d = unit == CAM_UNIT_RADIANS ? 0.45f : 25.0f;
 		if (vertical) d *= 0.6f;
 		if (c.firstDelta < 0) d = -d;
-		float ex, bx;
+		float ex, bx, best;
 		int r = LearnScreenConfirm(c.addr, d, &ex, &bx);
-		if (ex > bestEx[k]) { bestEx[k] = ex; bestBack[k] = bx; bestDelta[k] = d; }
+		best = ex;
 		// The pitch may sit at its limit one way (Rogue Warrior log 2026-11-20: 41fb5394
 		// turned 8.4 one way, 0.8 the other): try the other way too.
 		if (r != 1 && vertical) {
-			d = -d;
-			r = LearnScreenConfirm(c.addr, d, &ex, &bx);
-			if (ex > bestEx[k]) { bestEx[k] = ex; bestBack[k] = bx; bestDelta[k] = d; }
+			r = LearnScreenConfirm(c.addr, -d, &ex, &bx);
+			if (ex > best) best = ex;
+			if (r == 1) d = -d;
 		}
 		if (r == 1) r = LearnScreenConfirm(c.addr, d);    // twice: one noisy picture is not enough
 		if (g_learnAbort || g_lastTitleId != g_learnTitle) return -1;
-		if (r == 1) {
-			*chosen = c;
-			LearnLog("%hs: %08x confirmed on the screen", vertical ? "vertical" : "horizontal", (unsigned int)c.addr);
-			return 1;
-		}
-		if (r < 0 && nu < 4) unsure[nu++] = c;
+		order[m] = c;
+		score[m] = (r == 1 ? 1000.0f : 0.0f) + (best > 0.0f ? best : 0.0f);
+		m++;
 	}
-	// None passed the absolute threshold: one that stands out from all the others is measured
-	// again the same way, and taken if it still does (camera_learn.h, CamScreenStandout).
-	const int s = CamScreenStandout(bestEx, bestBack, no);
-	if (s >= 0) {
-		LearnLog("%hs: %08x stands out (%d above the noise, next best %d, x10) - checked again", vertical ? "vertical" : "horizontal",
-			(unsigned int)order[s].addr, (int)(bestEx[s] * 10.0f), (int)(CamSecondBest(bestEx, no, s) * 10.0f));
-		float ex, bx;
-		LearnScreenConfirm(order[s].addr, bestDelta[s], &ex, &bx);
-		if (g_learnAbort || g_lastTitleId != g_learnTitle) return -1;
-		const float next = CamSecondBest(bestEx, no, s);
-		if (ex >= 0.6f && ex >= (next > 0.2f ? next : 0.2f) * 3.0f && bx <= ex * 0.5f) {
-			*chosen = order[s];
-			LearnLog("%hs: %08x confirmed on the screen (stands out)", vertical ? "vertical" : "horizontal", (unsigned int)order[s].addr);
-			return 1;
-		}
-		LearnLog("%hs: %08x did not stand out the second time - the player is asked", vertical ? "vertical" : "horizontal",
-			(unsigned int)order[s].addr);
+	// Clearest change first; equal scores keep the search's ranking (stable sort).
+	for (size_t i = 1; i < m; i++) {
+		const CamCandidate v = order[i]; const float sv = score[i]; size_t j = i;
+		while (j > 0 && score[j - 1] < sv) { order[j] = order[j - 1]; score[j] = score[j - 1]; j--; }
+		order[j] = v; score[j] = sv;
 	}
-	// The clearest changes go to the player instead of being dropped (Metro 2033 log: "0 to ask").
-	for (int pick = 0; pick < 2 && nu < 4; pick++) {
-		int top = -1;
-		for (size_t k = 0; k < no; k++) {
-			bool listed = false;
-			for (size_t u = 0; u < nu; u++) listed = listed || unsure[u].addr == order[k].addr;
-			if (!listed && bestEx[k] >= 0.5f && (top < 0 || bestEx[k] > bestEx[top])) top = (int)k;
-		}
-		if (top < 0) break;
-		unsure[nu++] = order[top];
-	}
-	LearnLog("%hs: none of %u value(s) turned the view, %u to ask", vertical ? "vertical" : "horizontal",
-		(unsigned int)no, (unsigned int)nu);
-	for (size_t k = 0; k < nu; k++) {
+	const size_t ask = m < 8 ? m : 8;
+	LearnLog("%hs: %u value(s) checked on the screen, %u to try with the player", vertical ? "vertical" : "horizontal",
+		(unsigned int)no, (unsigned int)ask);
+	for (size_t k = 0; k < ask; k++) {
+		LearnLog("  try %u: %08x screen %d (x10)%hs%hs", (unsigned int)k + 1, (unsigned int)order[k].addr,
+			(int)((score[k] >= 1000.0f ? score[k] - 1000.0f : score[k]) * 10.0f),
+			score[k] >= 1000.0f ? " turned" : "", order[k].springs ? " went-back" : "");
 		LearnedCamera e = test;
-		if (vertical) { e.pitchMode = 1; e.pitchLevels = 0; e.pitchAddr = unsure[k].addr; e.signY = unsure[k].sign; }
-		else { e.levels = 0; e.yawAddr = unsure[k].addr; e.signX = unsure[k].sign; }
+		// The unit is only guessed once an axis is chosen: tried without it, a radian
+		// game turned ~57x too fast (Metro 2033, HB 2026-12-07). Same guess as after the choice.
+		if (!vertical || !test.yawAddr)
+			e.unit = (uint8_t)CamGuessUnitSeen(order[k], vertical,
+				order[k].firstDelta * (1000.0f / (float)LEARN_WINDOW_MS) * 0.22f, 0);
+		if (vertical) { e.pitchMode = 1; e.pitchLevels = 0; e.pitchAddr = order[k].addr; e.signY = order[k].sign; }
+		else { e.levels = 0; e.yawAddr = order[k].addr; e.signX = order[k].sign; }
 		g_learnTest = e;
 		MemoryBarrier();
 		g_learnAnswer = 0;
 		g_learnTestActive = 1;
 		g_learnState = LEARN_CONFIRM;
 		const int answer = vertical
-			? LearnAsk(STR_LEARN_CONFIRM_V_FMT, STR_LEARN_BOX_TEST_V_FMT, STR_LEARN_BOX_ASK_V, (int)k + 1, (int)nu)
-			: LearnAsk(STR_LEARN_CONFIRM_FMT, STR_LEARN_BOX_TEST_H_FMT, STR_LEARN_BOX_ASK_H, (int)k + 1, (int)nu);
+			? LearnAsk(STR_LEARN_CONFIRM_V_FMT, STR_LEARN_BOX_TEST_V_FMT, STR_LEARN_BOX_ASK_V, (int)k + 1, (int)ask)
+			: LearnAsk(STR_LEARN_CONFIRM_FMT, STR_LEARN_BOX_TEST_H_FMT, STR_LEARN_BOX_ASK_H, (int)k + 1, (int)ask);
 		g_learnState = LEARN_RUNNING;
 		g_learnTestActive = 0;
 		if (answer == 0) return -1;
 		if (answer == 1) {
-			*chosen = unsure[k];
-			LearnLog("%hs: %08x confirmed by the player", vertical ? "vertical" : "horizontal", (unsigned int)unsure[k].addr);
+			*chosen = order[k];
+			LearnLog("%hs: %08x confirmed by the player", vertical ? "vertical" : "horizontal", (unsigned int)order[k].addr);
 			return 1;
 		}
-		LearnLog("%hs: %08x rejected by the player", vertical ? "vertical" : "horizontal", (unsigned int)unsure[k].addr);
+		LearnLog("%hs: %08x rejected by the player", vertical ? "vertical" : "horizontal", (unsigned int)order[k].addr);
 	}
 	return 0;
 }
@@ -3617,16 +3708,48 @@ static int LearnConfirmAxis(const CamCandidate* cand, size_t n, bool vertical, c
 static bool LearnWaitCb(unsigned int ms, void*) { return LearnWait(ms); }
 const size_t LEARN_MAX_PATHS = 32;
 
-static size_t LearnStablePaths(LearnedCamera* p, size_t n, uint32_t yaw, int levels) {
+// true = a stick push moves the value at addr: the game is running, not paused.
+static bool LearnGameMoves(uint32_t addr, bool vertical) {
+	g_learnInject = 1;
+	bool moved = false;
+	for (int dir = 1; dir >= -1 && !moved; dir -= 2) {
+		float a, b;
+		if (!LearnReadFloat(addr, &a)) break;
+		if (!LearnPush(vertical ? 0 : dir * LEARN_STICK, vertical ? dir * LEARN_STICK : 0)) break;
+		if (!LearnReadFloat(addr, &b)) break;
+		moved = (b - a) > 0.0001f || (b - a) < -0.0001f;
+	}
+	LearnStick(0, 0);
+	g_learnInject = 0;
+	return moved;
+}
+
+static size_t LearnStablePaths(LearnedCamera* p, size_t n, uint32_t yaw, int levels, bool vertical) {
 	if (n == 0) return 0;
+	// Rogue Warrior 2026-12-07: checked while the game was still paused behind the
+	// confirm box, a word of scratch data "held" the object for 2 s and was saved as
+	// the pointer; in play it changes all the time. The game must run before and after.
+	int tries = 0;
+	while (!LearnGameMoves(yaw, vertical)) {
+		if (g_learnAbort || ++tries >= 5) {
+			LearnLog("pointer: the camera does not follow the stick (game paused?) - no pointer check");
+			return 0;
+		}
+		LearnLog("pointer: the camera does not follow the stick yet (game paused?) - waiting");
+		if (!LearnWait(2000)) return 0;
+	}
 	const size_t before = n;
 	n = CamKeepStablePaths(p, n, yaw, CAM_PATH_ROUNDS, CAM_PATH_EVERY_MS, LearnRead32Cb, LearnWaitCb, 0);
-	LearnLog("pointer: %d level(s), %u of %u path(s) kept leading to the camera for 2 s", levels,
+	if (n > 0 && !LearnGameMoves(yaw, vertical)) {
+		LearnLog("pointer: the game stopped during the check - no pointer kept");
+		return 0;
+	}
+	LearnLog("pointer: %d level(s), %u of %u path(s) kept leading to the camera for 2 s (game running)", levels,
 		(unsigned int)n, (unsigned int)before);
 	return n;
 }
 
-static bool LearnFindPointerPath(uint32_t yaw, uint32_t pitch, LearnedCamera* e) {
+static bool LearnFindPointerPath(uint32_t yaw, uint32_t pitch, LearnedCamera* e, bool vertical) {
 	static CamPointerHit hits[256];
 	static size_t hitTarget[256];
 	static LearnedCamera paths[LEARN_MAX_PATHS];
@@ -3661,7 +3784,7 @@ static bool LearnFindPointerPath(uint32_t yaw, uint32_t pitch, LearnedCamera* e)
 		p.levels = 1; p.base = hits[i].loc; p.off1 = 0;
 		p.yawAddr = yaw - hits[i].value; p.pitchAddr = pitchRel;
 	}
-	np = LearnStablePaths(paths, np, yaw, 1);
+	np = LearnStablePaths(paths, np, yaw, 1, vertical);
 	if (g_learnAbort) return false;
 	if (np == 0) {
 		// Level 2 (no fixed pointer, or none held still): heap words pointing just before the yaw, then fixed words
@@ -3727,7 +3850,7 @@ static bool LearnFindPointerPath(uint32_t yaw, uint32_t pitch, LearnedCamera* e)
 			p.off1 = lv1.loc - hits[i].value;
 			p.yawAddr = yaw - lv1.value; p.pitchAddr = pitchRel;
 		}
-		np = LearnStablePaths(paths, np, yaw, 2);
+		np = LearnStablePaths(paths, np, yaw, 2, vertical);
 		if (g_learnAbort) return false;
 	}
 	if (np == 0) { LearnLog("pointer: no path kept leading to the camera"); return false; }
@@ -3886,17 +4009,11 @@ static void CameraLearnRunInner() {
 		CamCandidate c;
 		int r = 0;
 		if (yaw) {
-			int8_t signY = 1;
-			CamCandidate seen;
-			memset(&seen, 0, sizeof(seen));
-			const uint32_t nearPitch = LearnFindPitchNear(yaw, &signY, &seen, lim, &aborted);
+			static CamCandidate nearC[8];
+			const size_t nn = LearnPitchNeighbours(yaw, (CamUnit)e.unit, nearC, &aborted);
 			if (aborted) { stoppedV = true; break; }
-			if (nearPitch) {
-				memset(&c, 0, sizeof(c));
-				c.addr = nearPitch; c.sign = signY; c.persistent = 1;
-				c.minSeen = seen.minSeen; c.maxSeen = seen.maxSeen;
-				c.firstDelta = (float)signY * (e.unit == CAM_UNIT_RADIANS ? 0.1f : 10.0f);   // only its unit matters
-				r = LearnConfirmAxis(&c, 1, true, test, &c);
+			if (nn > 0) {
+				r = LearnConfirmAxis(nearC, nn, true, test, &c);
 				if (r < 0) { stoppedV = true; break; }
 			}
 		}
@@ -3969,7 +4086,7 @@ static void CameraLearnRunInner() {
 		} else {
 			LearnedCamera p = e;
 			p.pitchMode = 0; p.pitchAddr = 0;
-			if (LearnFindPointerPath(yaw, 0, &p)) { e.levels = p.levels; e.base = p.base; e.off1 = p.off1; e.yawAddr = p.yawAddr; yawPerm = true; }
+			if (LearnFindPointerPath(yaw, 0, &p, false)) { e.levels = p.levels; e.base = p.base; e.off1 = p.off1; e.yawAddr = p.yawAddr; yawPerm = true; }
 		}
 		if (g_learnAbort) { LearnLog("canceled"); LearnNotify(STR_LEARN_CANCELED); return; }
 	}
@@ -3988,7 +4105,7 @@ static void CameraLearnRunInner() {
 			LearnedCamera q = e;
 			q.levels = 0; q.base = 0; q.off1 = 0; q.yawAddr = pitch; q.pitchMode = 0; q.pitchAddr = 0;
 			LearnLog("vertical: own pointer path (another object than the yaw)");
-			if (LearnFindPointerPath(pitch, 0, &q)) {
+			if (LearnFindPointerPath(pitch, 0, &q, true)) {
 				e.pitchMode = 1; e.pitchLevels = q.levels; e.pitchBase = q.base; e.pitchOff1 = q.off1; e.pitchAddr = q.yawAddr;
 				pitchPerm = true;
 			}
@@ -4437,6 +4554,298 @@ static void RunGentleUsbRescan() {
 	FileLog("USB report: done (read only, nothing was reset) - replug devices plugged at power-on");
 	FlushLogBuffer();
 }
+// --- USB port map, learned at every plug (2026-12-03, HB) -------------------------
+// See usb_port_map.h. The HID add hook only queues (VID, PID, kind, tick); the polling
+// thread reads which root-hub ports hold a node every 250 ms (the getters the USB report
+// already uses), puts each add on the port that just appeared and writes usb_port_map.txt.
+// Nothing is sent to any device.
+struct PendingHidAdd { volatile DWORD tick; WORD vid, pid; DWORD kind; deviceHandle* dev; };
+static PendingHidAdd g_hidAdds[8];
+static volatile LONG g_hidAddWrite = 0;
+static UpmMap g_upm;
+static bool g_upmLoaded = false;
+static unsigned long g_portAppeared[UPM_CTRL][UPM_PORTS];
+static bool g_portPresent[UPM_CTRL][UPM_PORTS];
+static bool g_portOwned[UPM_CTRL][UPM_PORTS];   // a HID add was put on it since it appeared
+static bool g_portPolled = false;
+static volatile DWORD g_hidRemoveAt = 0;   // set by the HID remove hook: read the ports 0.5 s later
+static int   g_resetPort = -1;      // last port we reset (c * UPM_PORTS + p) and when: its node can
+static DWORD g_resetPortAt = 0;     // vanish for a moment after the reset (2026-12-03 console test)
+
+// From the HID add hook (any context): queue only.
+static void QueueHidAdd(deviceHandle* dev, WORD vid, WORD pid, int subclass, int protocol) {
+	PendingHidAdd& a = g_hidAdds[(InterlockedIncrement(&g_hidAddWrite) - 1) & 7];
+	a.dev = dev;
+	a.vid = vid;
+	a.pid = pid;
+	a.kind = UpmKind(subclass, protocol);
+	MemoryBarrier();
+	const DWORD t = GetTickCount();
+	a.tick = t ? t : 1;
+}
+
+static void LoadUsbPortMap() {
+	g_upmLoaded = true;
+	g_upm.n = 0;
+	char path[128];
+	StudioPath(path, sizeof(path), "usb_port_map.txt");
+	std::ifstream f(path, std::ios::binary);
+	if (!f.is_open()) return;
+	std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+	UpmParse(text.c_str(), &g_upm);
+	FileLog("USB port map: %d port(s) known (usb_port_map.txt)", UpmPortCount(&g_upm));
+}
+
+static void SaveUsbPortMap() {
+	static char text[UPM_MAX * 80 + 160];   // polling thread only
+	const size_t len = UpmFormat(&g_upm, text, sizeof(text));
+	char path[128];
+	StudioPath(path, sizeof(path), "usb_port_map.txt");
+	std::ofstream f(path, std::ios::binary | std::ios::trunc);
+	if (f.is_open()) f.write(text, (std::streamsize)len);
+}
+
+static bool GetUsbNodeFns(PVOID* rootFn, PVOID* portFn) {
+	static PVOID s_root = NULL, s_port = NULL;
+	if (!s_root || !s_port) {
+		HANDLE kernel = NULL;
+		if (XexGetModuleHandle("xboxkrnl.exe", &kernel) < 0 || !kernel) return false;
+		XexGetProcedureAddress(kernel, 880, &s_root);   // UsbdGetRootHubDeviceNode(controller)
+		XexGetProcedureAddress(kernel, 881, &s_port);   // UsbdGetPortDeviceNode(root, port)
+	}
+	*rootFn = s_root;
+	*portFn = s_port;
+	return s_root && s_port && XboxKrnlVersion->Build == 17559;
+}
+
+// --- Keyboard / mouse players (2026-12-04, HB) --------------------------------------
+// Every keyboard / mouse joins the same player (the add hook, FindBootComboMember). About 1 s
+// later its port is known (PollUsbPortMap): RecordPlayerPort logs the zone and, for a second set,
+// shows how to make it another player. The player chooses with a gesture on the device itself
+// (PollPlayerGestures): mouse left + right held 2 s in the first minute after the plug, keyboard
+// Win+Shift+P any time. The same gesture puts it back. A dongle moves whole (same port).
+// players_one_kbm.txt turns the gesture off.
+
+// The device that made a player's XAM registration leaves (unplug or gesture) and others stay:
+// that registration goes and the others get a new one under the survivor's own index. A new
+// device only ever binds with its own index, so a dead index left in use could collide.
+static void RebindSurvivors(uint32_t oldContext, int oldBind, int survivor, int leaving) {
+	XamUserBindDeviceCallback(0xa7553952 + oldBind, 0x0000000010000005 + oldBind, 0, true, 0);
+	uint8_t ui = 0xFF;
+	const uint32_t ctx = 0x0000000010000005 + survivor;
+	XamUserBindDeviceCallback(0xa7553952 + survivor, ctx, 0, false, &ui);
+	for (int i = 0; i < 4; i++) {
+		Controller& k = connectedControllers[i];
+		if (i == leaving || !k.controllerDriver || k.deviceContext != oldContext) continue;
+		k.userIndex = ui;
+		k.xamBindIndex = survivor;
+		k.ownsXamBinding = i == survivor;
+		k.deviceContext = ctx;
+	}
+}
+
+static bool IsKbm(const Controller& k) { return k.controllerDriver && (k.isMouse || k.isKeyboard); }
+
+// The other keyboards / mice, for usb_zone.h.
+static int PlayerMembers(int self, UzMember* m) {
+	int n = 0;
+	for (int i = 0; i < 4; i++) {
+		const Controller& k = connectedControllers[i];
+		if (i == self || !IsKbm(k)) continue;
+		m[n].group = k.deviceContext;
+		m[n].port = (int)k.port1 - 1;
+		m[n].mouse = k.isMouse;
+		m[n].keyboard = k.isKeyboard && !k.isExtraKeyboardIf;
+		n++;
+	}
+	return n;
+}
+
+// Moves one device: target = a player's deviceContext to join, or -1 for a new player.
+static void MoveToPlayer(int self, int target) {
+	Controller& d = connectedControllers[self];
+	int remaining = -1;
+	for (int i = 0; i < 4; i++)
+		if (i != self && connectedControllers[i].controllerDriver && connectedControllers[i].deviceContext == d.deviceContext) remaining = i;
+	if (target < 0 && remaining < 0) return;   // already a player of its own
+	if (remaining < 0)
+		XamUserBindDeviceCallback(0xa7553952 + d.xamBindIndex, 0x0000000010000005 + d.xamBindIndex, 0, true, 0);
+	else if (d.ownsXamBinding)
+		RebindSurvivors(d.deviceContext, d.xamBindIndex, remaining, self);
+	if (target >= 0) {
+		for (int i = 0; i < 4; i++) {
+			const Controller& k = connectedControllers[i];
+			if (i == self || !k.controllerDriver || k.deviceContext != (uint32_t)target) continue;
+			d.userIndex = k.userIndex;
+			d.xamBindIndex = k.xamBindIndex;
+			d.deviceContext = k.deviceContext;
+			break;
+		}
+		d.ownsXamBinding = false;
+	} else {
+		uint8_t ui = 0xFF;
+		XamUserBindDeviceCallback(0xa7553952 + self, 0x0000000010000005 + self, 0, false, &ui);
+		d.userIndex = ui;
+		d.xamBindIndex = self;
+		d.deviceContext = 0x0000000010000005 + self;
+		d.ownsXamBinding = true;
+	}
+}
+
+static void RecordPlayerPort(deviceHandle* dev, unsigned c, unsigned pt) {
+	int self = -1;
+	for (int i = 0; i < 4; i++)
+		if (connectedControllers[i].controllerDriver && connectedControllers[i].deviceHandle == dev) self = i;
+	if (self < 0 || !IsKbm(connectedControllers[self])) return;
+	Controller& d = connectedControllers[self];
+	char namesPath[128];
+	StudioPath(namesPath, sizeof(namesPath), "usb_port_names.txt");
+	std::ifstream nf(namesPath, std::ios::binary);
+	const std::string names = nf.is_open() ? std::string((std::istreambuf_iterator<char>(nf)), std::istreambuf_iterator<char>()) : std::string();
+	const int zone = UzZone(names.c_str(), g_smcType, c, pt);
+	const int port = (int)(c * UPM_PORTS + pt);
+	d.port1 = (uint8_t)(port + 1);
+	d.zone1 = (uint8_t)(zone + 1);
+	UzMember m[4];
+	const int n = PlayerMembers(self, m);
+	const bool second = UzIsSecondSet(m, n, d.deviceContext, port, d.isMouse, d.isKeyboard && !d.isExtraKeyboardIf);
+	FileLog("Players: %hs on port %u:%u (%hs), player slot %d%hs", d.isMouse ? "mouse" : "keyboard", c, pt,
+		zone == UZ_FRONT ? "front" : zone == UZ_REAR ? "rear" : "zone unknown", (int)d.userIndex,
+		second ? " - second set, hint shown" : "");
+	if (second && !g_oneKbmPlayer) XNotifyUI(XNOTIFYUI_CUSTOM, (PWCHAR)WTr(STR_KBM_SECOND_SET));
+}
+
+// Polling thread. The gesture on a device moves it (and the other interface of its plug).
+static void PollPlayerGestures() {
+	if (g_oneKbmPlayer) return;
+	const DWORD now = GetTickCount();
+	for (int i = 0; i < 4; i++) {
+		Controller& k = connectedControllers[i];
+		if (!IsKbm(k) || k.isExtraKeyboardIf) { k.gestureSince = 0; continue; }
+		bool fire = false;
+		if (k.isMouse) {
+			// shortcut: mouse gesture only in the first minute (left + right also aim + fire in games).
+			const bool held = (k.lastMouseButtonsMask & 3) == 3 && now - k.plugTick < 60000;
+			if (!held) { k.gestureSince = 0; k.gestureDone = false; }
+			else if (!k.gestureSince) k.gestureSince = now ? now : 1;
+			else if (!k.gestureDone && now - k.gestureSince >= 2000) { k.gestureDone = true; fire = true; }
+		}
+		if (k.isKeyboard) {
+			const uint8_t mods = k.lastModifiers;
+			const bool held = k.lastKeyCode == 0x13 && (mods & 0x88) && (mods & 0x22);   // Win + Shift + P
+			if (held && !k.gestureDone) fire = true;
+			if (!k.isMouse) k.gestureDone = held;
+		}
+		if (!fire) continue;
+		UzMember m[4];
+		const int n = PlayerMembers(i, m);
+		const int target = UzToggleTarget(m, n, k.deviceContext, (int)k.port1 - 1);
+		if (target == -2) continue;
+		const uint32_t oldContext = k.deviceContext;
+		MoveToPlayer(i, target);
+		for (int j = 0; j < 4; j++)   // the other interface of the same plug follows
+			if (j != i && IsKbm(connectedControllers[j]) && k.port1 && connectedControllers[j].port1 == k.port1 &&
+				connectedControllers[j].deviceContext == oldContext)
+				MoveToPlayer(j, (int)k.deviceContext);
+		FileLog("Players: gesture on the %hs (port %d) -> %hs, player slot %d", k.isMouse ? "mouse" : "keyboard",
+			(int)k.port1 - 1, target < 0 ? "a player of its own" : "joined the other keyboard / mouse", (int)k.userIndex);
+		FlushLogBuffer();
+		XNotifyUI(XNOTIFYUI_CUSTOM, (PWCHAR)WTr(target < 0 ? STR_KBM_NEW_PLAYER : STR_KBM_JOINED));
+	}
+}
+
+// The root-hub port holding dev: its own node (a plain device) or its parent (a dongle's
+// interface), read in the controller's node pool. c * UPM_PORTS + p, or -1.
+static bool InUsbNodePool(const BYTE* pool, const void* address);
+static int PortOfDevice(PVOID rootFn, PVOID portFn, deviceHandle* dev) {
+	typedef deviceHandle* (*RootFn)(DWORD);
+	typedef deviceHandle* (*PortFn)(deviceHandle*, DWORD);
+	const unsigned long d = (unsigned long)dev;
+	for (DWORD c = 0; dev && c < UPM_CTRL; c++) {
+		deviceHandle* root = ((RootFn)rootFn)(c);
+		BYTE* hcd = ((BYTE**)K_USB_HCD_TABLE)[c];
+		const BYTE* pool = hcd ? *(BYTE**)(hcd + 0x40) : NULL;
+		if (!InUsbNodePool(pool, root)) pool = NULL;
+		for (DWORD pt = 0; root && pt < UPM_PORTS; pt++) {
+			deviceHandle* node = ((PortFn)portFn)(root, pt);
+			if (node && (!pool || InUsbNodePool(pool, node)) &&
+				UpmPortHoldsDeferred(pool, (unsigned long)pool, (unsigned long)node, &d, 1)) return (int)(c * UPM_PORTS + pt);
+		}
+	}
+	return -1;
+}
+
+// Polling thread, checked every 250 ms once the boot USB report ran. The ports are only read
+// on events (2026-12-03, HB: reading them 4 times a second all the time is too much): once to
+// take stock, 0.5 s after a HID remove (the port is then empty, so a replug into the same port
+// shows as new), and 1 s after a HID add. No plug, no kernel call.
+static void PollUsbPortMap(bool force) {
+	PVOID rootFn, portFn;
+	if (!g_studioDriveResolved || !GetUsbNodeFns(&rootFn, &portFn)) return;
+	const DWORD now = GetTickCount();
+	bool due = force || !g_portPolled;
+	const DWORD removedAt = g_hidRemoveAt;
+	if (removedAt && now - removedAt >= 500) { g_hidRemoveAt = 0; due = true; }
+	for (int i = 0; i < 8 && !due; i++)
+		if (g_hidAdds[i].tick && now - g_hidAdds[i].tick >= 1000) due = true;
+	if (!due) return;
+	if (!g_upmLoaded) LoadUsbPortMap();
+	typedef deviceHandle* (*RootFn)(DWORD);
+	typedef deviceHandle* (*PortFn)(deviceHandle*, DWORD);
+	for (DWORD c = 0; c < UPM_CTRL; c++) {
+		deviceHandle* root = ((RootFn)rootFn)(c);
+		for (DWORD pt = 0; pt < UPM_PORTS; pt++) {
+			const bool here = root && ((PortFn)portFn)(root, pt) != NULL;
+			// The first poll only takes stock: a device there at boot did not "appear".
+			if (here && !g_portPresent[c][pt] && g_portPolled) { g_portAppeared[c][pt] = now; g_portOwned[c][pt] = false; }
+			if (!here) g_portOwned[c][pt] = false;
+			g_portPresent[c][pt] = here;
+		}
+	}
+	g_portPolled = true;
+
+	static DWORD s_lastAddTick = 0;
+	static int s_lastAddPort = -1;
+	bool changed = false;
+	for (int i = 0; i < 8; i++) {
+		PendingHidAdd& a = g_hidAdds[i];
+		const DWORD t = a.tick;
+		if (!t || now - t < 1000) continue;   // read 1 s after the add, so its node is there
+		MemoryBarrier();
+		const WORD vid = a.vid, pid = a.pid;
+		const DWORD kind = a.kind;
+		deviceHandle* const dev = a.dev;
+		a.tick = 0;
+		char kinds[32];
+		UpmKindText(kind, kinds, sizeof(kinds));
+		// The device's own node says its port (2026-12-18, HB: a quick replug was missed and the
+		// port assistant then put every later plug one step off); the timing guess is the fallback.
+		int at = PortOfDevice(rootFn, portFn, dev);
+		if (at < 0) at = (g_resetPort >= 0 && t - g_resetPortAt < 5000) ? g_resetPort : UpmFindPort(g_portAppeared, g_portPresent, t);
+		if (at < 0) {
+			FileLog("USB port map: %04x:%04x %hs added, port not seen appearing (plugged back too fast, or before the boot report)", vid, pid, kinds);
+			continue;
+		}
+		const unsigned c = (unsigned)at / UPM_PORTS, pt = (unsigned)at % UPM_PORTS;
+		// The 2nd interface of the same plug (keyboard + mouse dongle): same port, < 1 s apart.
+		const bool newPlug = !(at == s_lastAddPort && t - s_lastAddTick < 1000);
+		s_lastAddPort = at;
+		s_lastAddTick = t;
+		g_portOwned[c][pt] = true;
+		char when[20];
+		SYSTEMTIME st;
+		GetLocalTime(&st);
+		_snprintf(when, sizeof(when) - 1, "%04u-%02u-%02u %02u:%02u", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute);
+		when[sizeof(when) - 1] = '\0';
+		const int r = UpmRecord(&g_upm, c, pt, vid, pid, kind, when, newPlug);
+		FileLog("USB port map: %04x:%04x %hs on port %u:%u%hs", vid, pid, kinds, c, pt,
+			r == 1 ? " - NEW port, saved in usb_port_map.txt" : r < 0 ? " - map full, not saved" : "");
+		if (r >= 0) changed = true;
+		RecordPlayerPort(dev, c, pt);
+	}
+	if (changed) SaveUsbPortMap();
+}
+
 // --- Port reset at boot, opt-in (2026-11-18, HB) ------------------------------
 // A keyboard / mouse plugged at power-on is taken by the console's own driver
 // before this plugin loads; resetting ITS root-hub port makes it enumerate again,
@@ -4445,13 +4854,27 @@ static void RunGentleUsbRescan() {
 // thread, kernel 17559 only, routine prologue checked. Only the ports listed in
 // usb_port_reset.txt ("controller:port" per line, e.g. "3:0") are touched, one every
 // 3 s, once per boot: the port map differs between consoles (HB's Slim: front =
-// 3:0 and 3:1, rear = 2:0 2:2 2:3, Wi-Fi on controller 1). No file = 3:0 and 3:1 (2026-12-01).
-// An empty port is skipped.
+// 3:0 and 3:1, rear = 2:0 2:2 2:3, Wi-Fi on controller 1). No file = the ports holding
+// a HID device put aside at boot (2026-12-18). An empty port is skipped.
 #define K_NODE_POOL_BYTES 0x1000
 static DWORD g_portResetList[8][2];
 static int   g_portResetCount = -1;      // -1 = file not read yet
 static int   g_portResetNext = 0;
 static DWORD g_portResetAt = 0;
+static unsigned long g_bootDeferred[8];  // handles of the HID devices put aside at boot (UpmDeferAdd)
+static int   g_bootDeferredN = 0;
+
+static DWORD g_hidAddDeviceAddr = 0;    // the console's HidAddDevice (hooked), to find its driver entry
+
+// The HID class driver entry: the word-1 value of a node whose entry has HidAddDevice at + 0xC.
+static DWORD FindHidDriverEntry(const BYTE* pool) {
+	for (DWORD i = 0; pool && g_hidAddDeviceAddr && i < K_NODE_POOL_BYTES / 16; i++) {
+		const DWORD w1 = *(const DWORD*)(pool + i * 16 + 4);
+		if (w1 >= 0x80000000 && w1 < 0x80200000 && !(w1 & 3) && *(const DWORD*)(w1 + 0xC) == g_hidAddDeviceAddr)
+			return w1;
+	}
+	return 0;
+}
 
 static bool InUsbNodePool(const BYTE* pool, const void* address) {
 	const BYTE* v = (const BYTE*)address;
@@ -4464,20 +4887,40 @@ static void ReadPortResetList() {
 	StudioPath(path, sizeof(path), "usb_port_reset.txt");
 	std::ifstream f(path);
 	if (!f.is_open()) {
-		// No file (2026-12-01, HB: a fresh install has no file, so devices plugged at power-on
-		// needed a replug): the two front ports of the Slim, 3:0 and 3:1, as the optional file
-		// of the zip. Not when the working folder is on a USB stick (that port may hold it).
-		// An empty usb_port_reset.txt turns this off; a file with ports replaces it.
-		// shortcut: the Slim port map (docs/USB_RESET.md); on a Fat 3:0 / 3:1 may be other
-		// ports - an empty port is skipped, a filled one re-enumerates. Revisit with Fat logs.
-		if (strncmp(g_studioDrive, "X360U", 5) == 0 || strncmp(g_studioDrive, "Usb", 3) == 0) {
-			FileLog("USB port reset: no usb_port_reset.txt, working folder on USB (%hs) - nothing reset", g_studioDrive);
-			return;
+		// No file: only the ports where a HID device put aside at boot sits now (2026-12-18, HB).
+		// History: the 1.4.2-pre default (3:0 and 3:1) rebooted a tester's Slim (discussion #12,
+		// a built-in device on those ports); then the ports where a keyboard / mouse had been seen,
+		// but a USB stick moved onto such a port was reset too (Aurora on the stick: crash). Now the
+		// device itself proves the port: it went through our HidAddDevice hook as a HID device.
+		// A USB stick, a disk, the Wi-Fi card never do.
+		PollUsbPortMap(true);
+		PVOID rootFn, portFn;
+		if (g_portPolled && GetUsbNodeFns(&rootFn, &portFn)) {
+			typedef deviceHandle* (*RootFn)(DWORD);
+			typedef deviceHandle* (*PortFn)(deviceHandle*, DWORD);
+			for (DWORD c = 0; c < UPM_CTRL; c++) {
+				deviceHandle* root = ((RootFn)rootFn)(c);
+				BYTE* hcd = ((BYTE**)K_USB_HCD_TABLE)[c];
+				const BYTE* pool = hcd ? *(BYTE**)(hcd + 0x40) : NULL;
+				if (!InUsbNodePool(pool, root)) pool = NULL;   // tables not as expected: own node only
+				const DWORD hidEntry = FindHidDriverEntry(pool);
+				for (DWORD pt = 0; root && pt < UPM_PORTS && g_portResetCount < 8; pt++) {
+					deviceHandle* node = ((PortFn)portFn)(root, pt);
+					if (!node || g_portOwned[c][pt] || (pool && !InUsbNodePool(pool, node))) continue;
+					const bool deferred = UpmPortHoldsDeferred(pool, (unsigned long)pool, (unsigned long)node, g_bootDeferred, g_bootDeferredN);
+					if (!deferred && !UpmPortHoldsHid(pool, (unsigned long)pool, (unsigned long)node, hidEntry)) continue;
+					bool listed = false;   // overlapping pools: the same node may come up twice
+					for (int k = 0; k < g_portResetCount; k++) listed |= g_portResetList[k][0] == c && g_portResetList[k][1] == pt;
+					if (listed) continue;
+					g_portResetList[g_portResetCount][0] = c;
+					g_portResetList[g_portResetCount][1] = pt;
+					g_portResetCount++;
+					FileLog("USB port reset: port %u:%u holds a HID device %hs (node %08x, HID driver %08x)", c, pt,
+						deferred ? "put aside at boot" : "the console bound before X360Remap", (DWORD)node, hidEntry);
+				}
+			}
 		}
-		g_portResetList[0][0] = 3; g_portResetList[0][1] = 0;
-		g_portResetList[1][0] = 3; g_portResetList[1][1] = 1;
-		g_portResetCount = 2;
-		FileLog("USB port reset: no usb_port_reset.txt - front ports 3:0 and 3:1 by default");
+		FileLog("USB port reset: no usb_port_reset.txt - %d port(s) to reset, %d HID device(s) put aside at boot", g_portResetCount, g_bootDeferredN);
 		return;
 	}
 	std::string line;
@@ -4526,6 +4969,11 @@ static bool ResetNextListedPort() {
 	// only the user's list decides. The Wi-Fi port must simply not be listed.
 	FileLog("USB port reset %u:%u: resetting node %08x", c, pt, (DWORD)dev);
 	FlushLogBuffer();
+	// The device comes back through HidAddDevice: put that add on this port.
+	g_portAppeared[c][pt] = GetTickCount();
+	g_portOwned[c][pt] = false;
+	g_resetPort = (int)(c * UPM_PORTS + pt);
+	g_resetPortAt = GetTickCount();
 	((ResetFn)K_RESET_ROOT_PORT)(root, pt);
 	FileLog("USB port reset %u:%u: done", c, pt);
 	FlushLogBuffer();
@@ -4630,6 +5078,7 @@ static void ClearStudioFlagOnTitleChange() {
 }
 
 usb_hid_descriptor hidDescriptorBuffer;
+static uint16_t g_cfgReportDescLen = 0;   // read at plug-in from the configuration descriptor, 0 = unknown
 int globalIndex = -1;
 void* reportDescriptorBuffer;
 MappingState g_mappingState;
@@ -5104,13 +5553,62 @@ HidControllerExtension* volatile g_descDriver = nullptr;
 // calloc / free (was calloc'ed in INIT_GET_HID_DESCRIPTOR).
 static uint8_t g_reportDescStatic[4096];
 
+// DualShock 4 and its copies (issue #14, 054c:09cc): a PS4 reads feature reports 0x02
+// (calibration) and 0x12 (pairing) and sets the light bar before it reads the pad. Some
+// copies blink and switch themselves off after ~15 s when nobody does. Failures are only
+// logged: a real DS4 works without these requests.
+static bool Ds4NeedsWake(uint16_t vid, uint16_t pid) {
+	return vid == 0x054c && (pid == 0x05c4 || pid == 0x09cc);
+}
+static uint8_t g_ds4Buf[64];
+
+// Issue #14 (2026-12-13): the 09cc copy works after the wake-up, then unplugs itself after
+// 5 to 55 s (charged, other port: same). Windows tools keep sending output reports to
+// clones; do the same: the light bar again every second. Polling thread only. One request
+// at a time; a request the kernel never answers (unplug) is forgotten after 3 s.
+static uint8_t g_ds4KeepBuf[32];
+static volatile LONG g_ds4KeepBusy = 0;
+static DWORD g_ds4KeepSentMs = 0;
+static DWORD g_ds4KeepCount = 0;
+static int32_t Ds4KeepAliveComplete(DWORD, int32_t status) {
+	if (status < 0 && g_ds4KeepCount < 5) FileLog("DS4 keep-alive: request failed (%x)", (unsigned int)status);
+	InterlockedExchange(&g_ds4KeepBusy, 0);
+	return 0;
+}
+static void Ds4KeepAliveTick() {
+	const DWORD now = GetTickCount();
+	if (now - g_ds4KeepSentMs < 1000) return;
+	if (g_ds4KeepBusy) {
+		if (now - g_ds4KeepSentMs < 3000) return;
+		InterlockedExchange(&g_ds4KeepBusy, 0);   // never answered: unplugged
+	}
+	for (int i = 0; i < (int)(sizeof(connectedControllers) / sizeof(Controller)); i++) {
+		Controller& k = connectedControllers[i];
+		HidControllerExtension* drv = k.controllerDriver;
+		if (!drv || !Ds4NeedsWake(k.vendorId, k.productId)) continue;
+		memset(g_ds4KeepBuf, 0, sizeof(g_ds4KeepBuf));
+		g_ds4KeepBuf[0] = 0x05; g_ds4KeepBuf[1] = 0x02; g_ds4KeepBuf[2] = 0x04;   // same report as the wake-up
+		g_ds4KeepBuf[8] = 0x40;   // green
+		g_ds4KeepBusy = 1;
+		g_ds4KeepSentMs = now;
+		if (++g_ds4KeepCount == 1) FileLog("DS4 keep-alive: light bar every second from now on");
+		SendControlRequest(drv->deviceHandle, &drv->controlTrb,
+			0x21, 0x09, 0x0205, k.interfaceNumber, sizeof(g_ds4KeepBuf), g_ds4KeepBuf, (DWORD)Ds4KeepAliveComplete);
+		return;   // one request per second in all
+	}
+}
+
 int32_t setConfigurationComplete(DWORD deviceHandle, int32_t status) {
 	HidControllerExtension* controllerDriver = (HidControllerExtension*)((BYTE*)deviceHandle - 36);
 	SafeDbgPrint("X360Remap: Control transfer completed.\n");
 
 	// A failed control transfer was never checked: the chain went on with an
 	// empty or garbage buffer (2026-10-23).
-	if (status < 0 && (g_InitState == InitState::INIT_SET_CONFIGURATION ||
+	// GET_DESCRIPTOR(HID) refused: some controllers do not answer it (2563:0575, 3537:2106,
+	// reports of 2026-12-15). It only gave the length, so ask for the report descriptor directly.
+	// Only for that refusal code: any other error (unplugged...) still gives up.
+	const bool hidDescRefused = (uint32_t)status == 0xC0051004 && g_InitState == InitState::INIT_GET_HID_DESCRIPTOR;
+	if (status < 0 && !hidDescRefused && (g_InitState == InitState::INIT_SET_CONFIGURATION ||
 	                   g_InitState == InitState::INIT_GET_HID_DESCRIPTOR ||
 	                   g_InitState == InitState::INIT_GET_REPORT_DESCRIPTOR)) {
 		FileLog("Init stage %d: control transfer failed (%x) for VID:%04x PID:%04x - giving up",
@@ -5141,10 +5639,16 @@ int32_t setConfigurationComplete(DWORD deviceHandle, int32_t status) {
 			(DWORD)setConfigurationComplete);
 	}
 	else if (g_InitState == InitState::INIT_GET_HID_DESCRIPTOR) {
-		hidDescriptorBuffer.wDescriptorLength = swap_endianness_16(hidDescriptorBuffer.wDescriptorLength);
+		if (hidDescRefused) {
+			hidDescriptorBuffer.wDescriptorLength = g_cfgReportDescLen ? g_cfgReportDescLen : HID_REPORT_DESC_FALLBACK_LEN;
+			FileLog("InitStage1 HID descriptor refused (%x) for VID:%04x PID:%04x - skipped, length %s",
+				(unsigned int)status, c.vendorId, c.productId, g_cfgReportDescLen ? "from the configuration" : "unknown");
+		} else {
+			hidDescriptorBuffer.wDescriptorLength = swap_endianness_16(hidDescriptorBuffer.wDescriptorLength);
+		}
 		SafeDbgPrint("X360Remap: Init Stage 2. Get hid descriptor: %x:%x completed successfully\r\n",
 			hidDescriptorBuffer.bLength, hidDescriptorBuffer.wDescriptorLength);
-		FileLog("InitStage2 HID descriptor ok, len=%d, requesting report descriptor",
+		FileLog("InitStage2 len=%d, requesting report descriptor",
 			hidDescriptorBuffer.wDescriptorLength);
 		g_InitState = InitState::INIT_GET_REPORT_DESCRIPTOR;
 
@@ -5174,7 +5678,37 @@ int32_t setConfigurationComplete(DWORD deviceHandle, int32_t status) {
 			reportDescriptorBuffer,
 			(DWORD)setConfigurationComplete);
 	}
-	else if (g_InitState == InitState::INIT_GET_REPORT_DESCRIPTOR) {
+	else if (g_InitState == InitState::INIT_GET_REPORT_DESCRIPTOR && Ds4NeedsWake(c.vendorId, c.productId)) {
+		FileLog("InitStage3 DualShock 4: reading feature 0x02 (calibration) to wake it");
+		g_InitState = InitState::INIT_DS4_CALIBRATION;
+		memset(g_ds4Buf, 0, sizeof(g_ds4Buf));
+		SendControlRequest(controllerDriver->deviceHandle, &controllerDriver->controlTrb,
+			0xA1, 0x01, 0x0302, c.interfaceNumber, 37, g_ds4Buf, (DWORD)setConfigurationComplete);
+	}
+	else if (g_InitState == InitState::INIT_DS4_CALIBRATION) {
+		FileLog("DS4 wake: feature 0x02 status %x, first bytes %02x %02x %02x - reading feature 0x12 (pairing)",
+			(unsigned int)status, g_ds4Buf[0], g_ds4Buf[1], g_ds4Buf[2]);
+		g_InitState = InitState::INIT_DS4_PAIRING;
+		memset(g_ds4Buf, 0, sizeof(g_ds4Buf));
+		SendControlRequest(controllerDriver->deviceHandle, &controllerDriver->controlTrb,
+			0xA1, 0x01, 0x0312, c.interfaceNumber, 16, g_ds4Buf, (DWORD)setConfigurationComplete);
+	}
+	else if (g_InitState == InitState::INIT_DS4_PAIRING) {
+		FileLog("DS4 wake: feature 0x12 status %x - setting the light bar (output 0x05)", (unsigned int)status);
+		g_InitState = InitState::INIT_DS4_LIGHTBAR;
+		memset(g_ds4Buf, 0, sizeof(g_ds4Buf));
+		g_ds4Buf[0] = 0x05;   // output report id
+		g_ds4Buf[1] = 0x02;   // flags: light bar only, no rumble
+		g_ds4Buf[2] = 0x04;
+		g_ds4Buf[7] = 0x00;   // red
+		g_ds4Buf[8] = 0x40;   // green: X360Remap's colour
+		g_ds4Buf[9] = 0x00;   // blue
+		SendControlRequest(controllerDriver->deviceHandle, &controllerDriver->controlTrb,
+			0x21, 0x09, 0x0205, c.interfaceNumber, 32, g_ds4Buf, (DWORD)setConfigurationComplete);
+	}
+	else if (g_InitState == InitState::INIT_GET_REPORT_DESCRIPTOR || g_InitState == InitState::INIT_DS4_LIGHTBAR) {
+		if (g_InitState == InitState::INIT_DS4_LIGHTBAR)
+			FileLog("DS4 wake: light bar status %x", (unsigned int)status);
 		// Report descriptor received. Everything else (parsing - dozens of
 		// heap allocations -, classification, opening the interrupt endpoint,
 		// XAM registration, buffer allocation) now runs in the POLLING THREAD
@@ -5665,6 +6199,7 @@ bool DetectIsKeyboard(HID_ReportInfo_t* info) {
 // input_state.json). Le mappage WASD/etc par defaut du clavier reste celui
 // deja utilise par le chemin boot (meme fichier X360Remap.json, meme
 // convention "keys").
+static void NoteTypedKeys(Controller* ctrl, const uint8_t* keys, int n, uint8_t mods);   // with g_liveInput
 void HidFillDescriptorKeyboardState(const uint8_t* payload, Controller* ctrl) {
 	HID_ReportInfo_t* info = ctrl->reportInfo;
 	uint8_t reportId = ctrl->reportId;
@@ -5678,6 +6213,8 @@ void HidFillDescriptorKeyboardState(const uint8_t* payload, Controller* ctrl) {
 	// keyboard it saw just the bits of codes 0-7 and reported "1" as the key.
 	uint8_t pressedCode = 0xFF;
 	uint8_t mods = 0;
+	uint8_t typed[6];
+	int typedN = 0;
 	for (HID_ReportItem_t* item = info->FirstReportItem; item; item = item->Next) {
 		if (item->ItemType != HID_REPORT_ITEM_In) continue;
 		if (item->Attributes.Usage.Page != HID_USAGE_PAGE_KEYBOARD_KEYPAD) continue;
@@ -5688,7 +6225,9 @@ void HidFillDescriptorKeyboardState(const uint8_t* payload, Controller* ctrl) {
 		if (bitmap && !item->Value) continue;
 		if (code >= 0xE0 && code <= 0xE7) { mods |= (uint8_t)(1 << (code - 0xE0)); continue; }
 		if (code > 3 && code < 0xE0 && pressedCode == 0xFF) pressedCode = (uint8_t)code;   // 1-3 = rollover/error codes
+		if (code > 3 && code < 0xE0 && typedN < 6) typed[typedN++] = (uint8_t)code;
 	}
+	NoteTypedKeys(ctrl, typed, typedN, mods);
 	if (pressedCode == 0xFF) {
 		for (uint8_t bit = 0; bit < 8; bit++)
 			if ((mods >> bit) & 1) { pressedCode = 0xE0 + bit; break; }
@@ -6178,6 +6717,7 @@ void HidFillBootKeyboardState(const uint8_t* payload, ButtonsReport* out, Contro
 	}
 	ctrl->lastModifiers = r->modifiers;
 	ctrl->lastKeyCode = pressedCode;
+	NoteTypedKeys(ctrl, r->keycodes, 6, r->modifiers);
 	g_overlayMods = r->modifiers;
 	for (int i = 0; i < 6; i++) g_overlayKeys[i] = r->keycodes[i];
 
@@ -6301,6 +6841,14 @@ void HidFillBootKeyboardState(const uint8_t* payload, ButtonsReport* out, Contro
 // tour" de "il boucle mais s'arrete toujours a la meme etape".
 volatile int g_pollPhase = 0;
 volatile int g_pollPhaseMax = 0;
+// Where a caught polling-thread exception happened, as an offset into the plugin (testers'
+// reports 2026-12-11 only had "phase=4" / "phase=7"; the offset points at the function).
+static DWORD g_selfBase = 0, g_selfSize = 0;
+static volatile DWORD g_pollExcAddr = 0;
+static int RememberPollException(EXCEPTION_POINTERS* ep) {
+	g_pollExcAddr = (ep && ep->ExceptionRecord) ? (DWORD)(uintptr_t)ep->ExceptionRecord->ExceptionAddress : 0;
+	return EXCEPTION_EXECUTE_HANDLER;
+}
 
 // Horodatage du dernier passage du thread de polling. Permet a un AUTRE
 // thread (celui du jeu, via XInputdReadStateHook) de constater que le thread
@@ -6691,8 +7239,62 @@ struct LiveInputBlock {
 	volatile LONG seq;           // odd while being written
 	volatile LONG len;
 	char json[768];
+	char folder[96];             // working folder's base as an object path, "" = unknown
+	char drive[16];              // the same as named here ("X360UI:")
+	const char* logTail;         // g_logTail
+	uint32_t logTailSize;
+	volatile LONG logTailPos;    // mirrors g_logTailPos
+	volatile uint32_t portsRead, portPresent, portOwned;   // USB ports, bit c * 8 + p (port assistant)
+	// Key queue for the Studio's text fields (R4, 2026-12-07, HB: "comme sur un pc"): every NEW
+	// key press, code | modifiers << 8, so fast typing loses nothing and Shift / AltGr arrive.
+	uint32_t keyMagic;           // 'KEYQ' = this part exists (an older plugin's block ends above)
+	volatile LONG keyCount;      // presses ever queued; entry i is keyRing[i & 31]
+	uint16_t keyRing[32];
 };
-static LiveInputBlock g_liveInput = { 0x58333652, 0x4C495645, nullptr, 0, 0, { 0 } };
+static LiveInputBlock g_liveInput = { 0x58333652, 0x4C495645, nullptr, 0, 0, { 0 }, { 0 }, { 0 }, g_logTail, LOG_TAIL_SIZE, 0, 0, 0, 0, 0x4B455951 };
+
+// From the keyboard report handlers. Several keyboards may write at once: a press can be lost
+// then, nothing worse.
+static void NoteTypedKeys(Controller* ctrl, const uint8_t* keys, int n, uint8_t mods) {
+	for (int i = 0; i < n; i++) {
+		const uint8_t k = keys[i];
+		if (k <= 3 || k >= 0xE0) continue;
+		bool held = false;
+		for (int j = 0; j < 6 && !held; j++) held = ctrl->typedPrev[j] == k;
+		if (held) continue;
+		const LONG c = g_liveInput.keyCount;
+		g_liveInput.keyRing[c & 31] = (uint16_t)(k | (mods << 8));
+		MemoryBarrier();
+		g_liveInput.keyCount = c + 1;
+	}
+	for (int j = 0; j < 6; j++) ctrl->typedPrev[j] = j < n ? keys[j] : 0;
+}
+
+// Polling thread: the info part (where the working folder is), once it is known.
+static void PublishPluginInfo() {
+	if (!g_liveInput.self) g_liveInput.self = &g_liveInput;
+	g_liveInput.logTailPos = g_logTailPos;
+	// Which root-hub ports hold a device, and which a HID add claimed (port assistant, 2026-12-03).
+	uint32_t present = 0, owned = 0;
+	for (int c = 0; c < UPM_CTRL; c++)
+		for (int p = 0; p < UPM_PORTS; p++) {
+			if (g_portPresent[c][p]) present |= 1u << (c * UPM_PORTS + p);
+			if (g_portOwned[c][p]) owned |= 1u << (c * UPM_PORTS + p);
+		}
+	g_liveInput.portPresent = present;
+	g_liveInput.portOwned = owned;
+	g_liveInput.portsRead = g_portPolled ? 1 : 0;
+	if (!g_studioDriveResolved || g_liveInput.drive[0]) return;
+	const char* obj = "";
+	if (!_stricmp(g_studioDrive, "HDD:") || !_stricmp(g_studioDrive, "X360R:")) obj = "\\Device\\Harddisk0\\Partition1\\";
+	else if (!_stricmp(g_studioDrive, "X360U0:")) obj = "\\Device\\Mass0\\";
+	else if (!_stricmp(g_studioDrive, "X360U1:")) obj = "\\Device\\Mass1\\";
+	else if (!_stricmp(g_studioDrive, "X360U2:")) obj = "\\Device\\Mass2\\";
+	else if (!_stricmp(g_studioDrive, "X360UI:")) obj = g_home.base;
+	strncpy(g_liveInput.folder, obj, sizeof(g_liveInput.folder) - 1);
+	MemoryBarrier();
+	strncpy(g_liveInput.drive, g_studioDrive, sizeof(g_liveInput.drive) - 1);
+}
 
 static void PublishLiveInput(const char* json, int len) {
 	if (len <= 0 || len >= (int)sizeof(g_liveInput.json)) return;
@@ -6748,7 +7350,7 @@ static void WriteInputStateSnapshot() {
 		keyCode, mouseButton, (long)mouseDX, (long)mouseDY, mouseButtonsMask, (long)wheelDelta,
 		(int)g_rawMouseLen, rawHex, (unsigned long)g_rawMouseSeq, GetTickCount(), devs, (unsigned long)g_padButtonsHeld, xBtn);
 	if (len > 0 && len < (int)sizeof(json)) PublishLiveInput(json, len);
-	if (len > 0 && !g_studioDriveIsOwnLink) {
+	if (len > 0 && g_inputStateFileOk) {
 		char statePath[128];
 		StudioPath(statePath, sizeof(statePath), "input_state.json");
 		std::ofstream f(statePath, std::ios::binary | std::ios::trunc);
@@ -7173,6 +7775,7 @@ unsigned int __stdcall MappingManagerThreadProc(void* param){
 				lastVideoMode = videoMode;
 			}
 		}
+		Ds4KeepAliveTick();
 		if ((GetTickCount() - lastHeartbeatMs) >= (fineGrained ? 1000 : 30000)) {
 			lastHeartbeatMs = GetTickCount();
 			// No SMC temperatures here: that read came in with the boot hangs,
@@ -7717,6 +8320,8 @@ unsigned int __stdcall MappingManagerThreadProc(void* param){
 			}
 		}
 		if (g_usbRescanDone) {
+			static DWORD s_mapPoll = 0;
+			if (GetTickCount() - s_mapPoll >= 250) { s_mapPoll = GetTickCount(); PollUsbPortMap(false); }
 			static DWORD s_askCheck = 0;
 			bool asked = false;
 			if (GetTickCount() - s_askCheck > 2000) {
@@ -7732,6 +8337,8 @@ unsigned int __stdcall MappingManagerThreadProc(void* param){
 			}
 		}
 #endif
+
+		PublishPluginInfo();   // where the Studio finds our folder and last log lines
 
 		// Guide button requested from the input hook (see g_guideRequest).
 		{
@@ -8101,7 +8708,7 @@ unsigned int __stdcall MappingManagerThreadProc(void* param){
 				const bool writeInputState = true;
 #endif
 				if (len > 0 && len < (int)sizeof(json)) PublishLiveInput(json, len);
-				if (len > 0 && writeInputState && !g_studioDriveIsOwnLink) {
+				if (len > 0 && writeInputState && g_inputStateFileOk) {
 					char statePath[128];
 					StudioPath(statePath, sizeof(statePath), "input_state.json");
 					std::ofstream f(statePath, std::ios::binary | std::ios::trunc);
@@ -8230,6 +8837,7 @@ unsigned int __stdcall MappingManagerThreadProc(void* param){
 					}
 					s_heldKey = key;
 				}
+				PollPlayerGestures();   // second keyboard / mouse: its own player or not (2026-12-04)
 				// Scroll Lock: players merged / separate (see g_playersSeparate),
 				// kept in players_merged.txt.
 				{
@@ -8250,6 +8858,32 @@ unsigned int __stdcall MappingManagerThreadProc(void* param){
 						XNotifyUI(XNOTIFYUI_CUSTOM, (PWCHAR)WTr(g_playersSeparate ? STR_PLAYERS_SEPARATE : STR_PLAYERS_MERGED));
 					}
 					s_playersKeyHeld = down;
+				}
+				// Win + Shift + S: swap players 1 and 2 (g_padFirst), kept in players_pad_first.txt.
+				{
+					static bool s_swapHeld = false;
+					const uint8_t mods = AnyKeyboardModifiers();
+					const bool combo = ((mods & 0x88) || (mods & 0x44)) && (mods & 0x22) && keyCode == (int)HID_KEY_S;
+					if (combo && !s_swapHeld) {
+						g_padFirst = !g_padFirst;
+						char pp[128];
+						StudioPath(pp, sizeof(pp), "players_pad_first.txt");
+						if (g_padFirst) {
+							std::ofstream o(pp, std::ios::binary | std::ios::trunc);
+							if (o.is_open()) o << "Players: swapped (controller = player 1, keyboard / mouse = player 2). Delete this file (or press Win+Shift+S) to put them back.\r\n";
+						} else {
+							DeleteFileA(pp);
+						}
+						if (!g_playersSeparate) {   // swapping only means something for separate players
+							g_playersSeparate = true;
+							StudioPath(pp, sizeof(pp), "players_merged.txt");
+							DeleteFileA(pp);
+						}
+						FileLog("Win+Shift+S: players %hs", g_padFirst ? "SWAPPED - controller = player 1" : "back - keyboard / mouse = player 1");
+						FlushLogBuffer();
+						XNotifyUI(XNOTIFYUI_CUSTOM, (PWCHAR)WTr(g_padFirst ? STR_PLAYERS_PAD_FIRST : STR_PLAYERS_KBM_FIRST));
+					}
+					s_swapHeld = combo;
 				}
 #if EN_CAMERA_LEARN
 				CameraLearnPoll(keyCode);   // v1.2.1: F12 camera search, see CameraLearnRun
@@ -8602,7 +9236,7 @@ unsigned int __stdcall MappingManagerThreadProc(void* param){
 		// see the FileLog/FlushLogBuffer comment above for why.
 		FlushLogBuffer();
 	}
-	__except (EXCEPTION_EXECUTE_HANDLER) {
+	__except (RememberPollException(GetExceptionInformation())) {
 		// Ce thread mourait ici silencieusement, emportant le hot-reload avec
 		// lui (voir le bloc de commentaire en tete de boucle). Desormais :
 		// on logue OU et POURQUOI, on force l'ecriture disque immediatement
@@ -8613,8 +9247,11 @@ unsigned int __stdcall MappingManagerThreadProc(void* param){
 		// FlushLogBuffer est appele directement ici plutot que de compter sur
 		// le tour suivant : si l'exception se repete a chaque iteration, on
 		// veut quand meme la premiere trace sur le disque.
-		FileLog("EXCEPTION polling thread: phase=%d code=%08x - caught, thread keeps running",
-			(int)g_pollPhase, (unsigned int)GetExceptionCode());
+		const DWORD ea = g_pollExcAddr;
+		const bool ours = g_selfBase && ea >= g_selfBase && ea - g_selfBase < g_selfSize;
+		FileLog("EXCEPTION polling thread: phase=%d code=%08x at %08x (%hs+%x) - caught, thread keeps running",
+			(int)g_pollPhase, (unsigned int)GetExceptionCode(), (unsigned int)ea,
+			ours ? "X360Remap" : "outside plugin", ours ? (unsigned int)(ea - g_selfBase) : 0u);
 		FlushLogBuffer();
 	}
 
@@ -9192,6 +9829,7 @@ int interruptHandler(DWORD deviceHandle, int32_t a2) {
 
 
 int HidRemoveDeviceHook(deviceHandle* deviceHandle2) {
+	g_hidRemoveAt = GetTickCount() | 1;   // USB port map: read the ports once it is gone
 	bool found = false;
 	int index = 0;
 	for (int i = 0; i < (sizeof(connectedControllers) / sizeof(Controller)); i++) {
@@ -9278,6 +9916,7 @@ int HidRemoveDeviceHook(deviceHandle* deviceHandle2) {
 			connectedControllers[index].isMouse || connectedControllers[index].isKeyboard;
 		const int  bindIndex     = connectedControllers[index].xamBindIndex;
 		const bool wasBindOwner  = connectedControllers[index].ownsXamBinding;
+		const uint32_t oldContext = connectedControllers[index].deviceContext;
 
 		memset(&connectedControllers[index], 0, sizeof(Controller));
 		// memset leaves lastKeyCode/lastMouseButtonIdx at 0, which is a real
@@ -9395,15 +10034,18 @@ int HidRemoveDeviceHook(deviceHandle* deviceHandle2) {
 		SafeDbgPrint("X360Remap: Removed controller with handle %p\n", deviceHandle2);
 
 		if (wasBootDevice) {
-			int remaining = FindBootComboMember();
+			// Two keyboard / mouse players (2026-12-04): only a member of the SAME player keeps it alive.
+			int remaining = -1;
+			for (int i = 0; i < 4; i++)
+				if (connectedControllers[i].controllerDriver && connectedControllers[i].deviceContext == oldContext &&
+					(connectedControllers[i].isMouse || connectedControllers[i].isKeyboard || connectedControllers[i].isBootProtocol))
+					remaining = i;
 			if (remaining < 0) {
 				XamUserBindDeviceCallback(0xa7553952 + bindIndex, 0x0000000010000005 + bindIndex, 0, true, 0);
 				FileLog("Last boot device removed - released shared player slot");
 			} else if (wasBindOwner) {
-				// Hand ownership to a surviving member; the registration itself
-				// (and therefore bindIndex) is unchanged.
-				connectedControllers[remaining].ownsXamBinding = true;
-				FileLog("Boot device removed - shared player slot kept alive by remaining device");
+				RebindSurvivors(oldContext, bindIndex, remaining, index);
+				FileLog("Boot device removed - remaining device re-registered the player (index %d)", remaining);
 			}
 		} else {
 			XamUserBindDeviceCallback(0xa7553952 + index, 0x0000000010000005 + index, 0, true, 0);
@@ -9442,6 +10084,7 @@ int HidAddDeviceHook(deviceHandle* deviceHandle) {
 	FileLog("HidAddDevice. VID:%04x PID:%04x class:%d subclass:%d protocol:%d",
 		vendorId, productId, interface_descriptor->bInterfaceClass,
 		interface_descriptor->bInterfaceSubClass, interface_descriptor->bInterfaceProtocol);
+	QueueHidAdd(deviceHandle, vendorId, productId, interface_descriptor->bInterfaceSubClass, interface_descriptor->bInterfaceProtocol);
 
 	// --- Device acceptance policy (2026-07-31, "radical" narrowing;
 	// ASSOUPLIE le 2026-09-10 pour les claviers non-boot-protocol) ---
@@ -9583,6 +10226,7 @@ int HidAddDeviceHook(deviceHandle* deviceHandle) {
 		// the exact configuration known to be stable.
 		if (g_bootUsbResetInProgress) {
 			FileLog("Deferred VID:%04x PID:%04x - boot window (replug it once booted)", vendorId, productId);
+			UpmDeferAdd(g_bootDeferred, &g_bootDeferredN, 8, vendorId, (unsigned long)deviceHandle);
 			return HidAddDeviceDetour.GetOriginal<decltype(&HidAddDeviceHook)>()(deviceHandle);
 		}
 
@@ -9604,6 +10248,7 @@ int HidAddDeviceHook(deviceHandle* deviceHandle) {
 
 		Controller bc;
 		memset(&bc, 0, sizeof(Controller));
+		bc.plugTick = GetTickCount();
 		bc.deviceHandle    = deviceHandle;
 		bc.vendorId        = vendorId;
 		bc.productId       = productId;
@@ -9834,6 +10479,7 @@ int HidAddDeviceHook(deviceHandle* deviceHandle) {
 				vendorId, productId);
 			FileLog("Deferred VID:%04x PID:%04x - boot USB reset window (replug it once booted)",
 				vendorId, productId);
+			UpmDeferAdd(g_bootDeferred, &g_bootDeferredN, 8, vendorId, (unsigned long)deviceHandle);
 			return HidAddDeviceDetour.GetOriginal<decltype(&HidAddDeviceHook)>()(deviceHandle);
 		}
 
@@ -9878,6 +10524,8 @@ int HidAddDeviceHook(deviceHandle* deviceHandle) {
 		// Numero d'interface, utilise dans wIndex des requetes de descripteur
 		// (AUDIT_2026-09.md, C5 - voir setConfigurationComplete).
 		c.interfaceNumber = interface_descriptor->bInterfaceNumber;
+		g_cfgReportDescLen = MmIsAddressValid((BYTE*)interface_descriptor + 17)
+			? HidReportLengthAfterInterface((const uint8_t*)interface_descriptor) : 0;
 		c.map = FindMapping(vendorId, productId);
 		c.nintendo_handshake_state = NINTENDO_HANDSHAKE_STATE::INITIAL;
 
@@ -10189,7 +10837,11 @@ NTSTATUS XInputdReadStateHook(DWORD dwDeviceContext, PDWORD pdwPacketNumber, PXI
 				if (!c)
 					c = &connectedControllers[i];   // primary: owns the packet counter
 				MergeButtonsReport(&b, &connectedControllers[i].currentState);
-				if (connectedControllers[i].isMouse)
+				// Two mice on one player (HB 2026-12-04: the Rapoo stayed dead until the
+				// other mouse was moved): the mouse with motion pending drives the stick,
+				// not always the last one in the table.
+				if (connectedControllers[i].isMouse &&
+					(!mouseCtrl || (mouseCtrl->mouseAccumX == 0 && mouseCtrl->mouseAccumY == 0 && mouseCtrl->mouseWheelAccum == 0)))
 					mouseCtrl = &connectedControllers[i];
 				Controller& k = connectedControllers[i];
 				const HidDeviceMapping* km = k.map;
@@ -10225,6 +10877,20 @@ NTSTATUS XInputdReadStateHook(DWORD dwDeviceContext, PDWORD pdwPacketNumber, PXI
 		// branch below, g_mergeInternalRead). The game gets a resting pad here,
 		// so the mouse movement is not used up by this read.
 		const bool kbmSlot = c->isMouse || c->isKeyboard;
+		// Swapped players, keyboard / mouse on slot 0: this USB pad's slot plays the keyboard / mouse.
+		if (g_playersSeparate && g_padFirst && !g_mergeInternalRead && !kbmSlot && dwDeviceContext == g_swapPadCtx &&
+			g_swapKbmTick != 0 && (GetTickCount() - g_swapKbmTick) < 500) {
+			static XINPUT_GAMEPAD s_lastSwap;
+			MemoryBarrier();
+			*pInputData = g_swapKbm;
+			if (memcmp(&s_lastSwap, pInputData, sizeof(XINPUT_GAMEPAD)) != 0) {
+				s_lastSwap = *pInputData;
+				++c->packetNumber;
+			}
+			if (pdwPacketNumber) *pdwPacketNumber = c->packetNumber;
+			if (unk) *unk = FALSE;
+			return STATUS_SUCCESS;
+		}
 		// Only while the pad really receives it (g_mergeDeliveredTick): if the
 		// game stops reading the pad, this slot works normally again.
 		// Separate players: the keyboard / mouse took player 1 from the pad, so
@@ -10862,6 +11528,39 @@ NTSTATUS XInputdReadStateHook(DWORD dwDeviceContext, PDWORD pdwPacketNumber, PXI
 			}
 		}
 
+		// Swapped players, keyboard / mouse on slot 0 (player 1): this slot plays the pad (our USB
+		// pad on another slot, else the original controller) and the pad's slot plays this input.
+		if (g_playersSeparate && g_padFirst && !g_mergeInternalRead && kbmSlot && c->userIndex == 0) {
+			XINPUT_GAMEPAD pad;
+			memset(&pad, 0, sizeof(pad));
+			bool have = false;
+			DWORD padCtx = 0;
+			for (int i = 0; i < (int)(sizeof(connectedControllers) / sizeof(Controller)); i++) {
+				Controller& k = connectedControllers[i];
+				if (!k.controllerDriver || k.isMouse || k.isKeyboard || k.deviceContext == dwDeviceContext ||
+					k.userIndex == 0 || k.userIndex == 0xFF) continue;
+				DWORD pkt = 0;
+				g_mergeInternalRead = true;
+				have = XInputdReadStateHook(k.deviceContext, &pkt, &pad, nullptr) == STATUS_SUCCESS;
+				g_mergeInternalRead = false;
+				padCtx = k.deviceContext;
+				break;
+			}
+			if (!have && g_realPadTick != 0 && (GetTickCount() - g_realPadTick) < 500) {
+				MemoryBarrier();
+				pad = g_realPad;
+				have = true;
+				padCtx = 0;
+			}
+			if (have) {
+				g_swapKbm = *pInputData;
+				g_swapPadCtx = padCtx;
+				MemoryBarrier();
+				g_swapKbmTick = GetTickCount();
+				*pInputData = pad;
+			}
+		}
+
 		// Merged players, this slot is player 1: the real controller's input
 		// is added (the pad keeps working as player 1 with the mouse too).
 		if (!g_playersSeparate && !g_mergeInternalRead && kbmSlot && c->userIndex == 0 &&
@@ -10878,7 +11577,7 @@ NTSTATUS XInputdReadStateHook(DWORD dwDeviceContext, PDWORD pdwPacketNumber, PXI
 		// / mouse slot is read here. Separate: it REPLACES this pad (keyboard / mouse
 		// = player 1) and that slot plays the pad. Merged: it is added to this pad
 		// and that slot rests.
-		if (!g_mergeInternalRead && !kbmSlot && c->userIndex == 0) {
+		if (!g_mergeInternalRead && !kbmSlot && c->userIndex == 0 && !(g_playersSeparate && g_padFirst)) {
 			Controller* v = nullptr;
 			for (int i = 0; i < (int)(sizeof(connectedControllers) / sizeof(Controller)); i++) {
 				Controller& k = connectedControllers[i];
@@ -10984,7 +11683,18 @@ NTSTATUS XInputdReadStateHook(DWORD dwDeviceContext, PDWORD pdwPacketNumber, PXI
 		}
 		if (dwDeviceContext == s_targetCtx) s_targetTick = now;
 
-		if (realStatus == 0 && pInputData && dwDeviceContext == s_targetCtx &&
+		// Swapped players: the original controller stays player 1 (no swap); if the keyboard /
+		// mouse holds slot 0, this slot plays it instead (g_swapKbm).
+		if (realStatus == 0 && pInputData && dwDeviceContext == s_targetCtx && g_playersSeparate && g_padFirst &&
+			!g_remapPaused && !g_mergeInternalRead && !g_pollRealRead) {
+			g_player1TakerCtx = 0;
+			if (g_swapPadCtx == 0 && g_swapKbmTick != 0 && (now - g_swapKbmTick) < 500) {
+				MemoryBarrier();
+				const XINPUT_GAMEPAD virt = g_swapKbm;
+				if (memcmp(&virt, &s_lastVirt, sizeof(virt)) != 0) { s_lastVirt = virt; s_mergeBump++; }
+				*pInputData = virt;
+			}
+		} else if (realStatus == 0 && pInputData && dwDeviceContext == s_targetCtx &&
 			!g_remapPaused && !g_mergeInternalRead && !g_pollRealRead) {
 			Controller* v = nullptr;
 			for (int i = 0; i < (int)(sizeof(connectedControllers) / sizeof(Controller)); i++) {
@@ -11184,6 +11894,35 @@ BOOL APIENTRY DllMain(HANDLE Handle, DWORD Reason, PVOID Reserved) {
 		// Libelle mis a jour (AUDIT M5) : le journal s'annoncait encore sous le
 		// nom et la version du projet d'origine.
 		FileLog("--- X360Remap plugin v%hs (fork of hiddriver360) starting, dashboard build %d ---", X360REMAP_VERSION, XboxKrnlVersion->Build);
+		FileLog("Fix 2026-12-03: no USB port reset without usb_port_reset.txt; working folder where X360Remap is installed");
+		// Our own loader entry (the module handle is it, as in XexUtils Detour.cpp): where we were loaded from.
+		__try {
+			PLDR_DATA_TABLE_ENTRY self = (PLDR_DATA_TABLE_ENTRY)Handle;
+			if (self && MmIsAddressValid(self) && self->FullDllName.Buffer && MmIsAddressValid(self->FullDllName.Buffer))
+				IpNarrow(self->FullDllName.Buffer, self->FullDllName.Length, g_homePath, sizeof(g_homePath));
+			if (self && MmIsAddressValid(self)) {
+				g_selfBase = (DWORD)(uintptr_t)self->ImageBase;
+				g_selfSize = self->SizeOfFullImage;
+				FileLog("Plugin image at %08x, size %x (exception offsets are relative to it)", (unsigned int)g_selfBase, (unsigned int)g_selfSize);
+			}
+		}
+		__except (EXCEPTION_EXECUTE_HANDLER) {
+			g_homePath[0] = '\0';
+		}
+		g_home = ClassifyInstallPath(g_homePath, false);
+		FileLog("Installed at \"%hs\": %hs%hs%hs", g_homePath,
+			g_home.kind == INSTALL_HDD ? "hard drive, working folder HDD:\\X360RemapStudio" :
+			g_home.kind == INSTALL_USB ? "USB stick, working folder " :
+			g_home.kind == INSTALL_OTHER ? "other storage, working folder " : "unknown, usual search",
+			g_home.base, g_home.base[0] ? "X360RemapStudio" : "");
+		{
+			// SMC 0x12 = SMC version, byte 1 = board (console_model.h). Once, here, like IsTrayOpen above.
+			BYTE in[0x10] = { 0 }, o[0x10] = { 0 };
+			in[0] = 0x12;
+			HalSendSMCMessage(in, o);
+			g_smcType = o[1];
+			FileLog("Console: %hs (%hs), SMC type 0x%02X version %u.%u", ConsoleBoardName(o[1]), ConsoleFamily(o[1]), o[1], o[2], o[3]);
+		}
 		// Controllers known in advance: last lookup of FindMapping.
 		g_extraMappingLookup = FindKnownControllerMapping;
 		FileLog("Known controllers list: %u controllers (SDL GameControllerDB)", kKnownControllerCount);
@@ -11229,7 +11968,7 @@ BOOL APIENTRY DllMain(HANDLE Handle, DWORD Reason, PVOID Reserved) {
 		if (ResolveStudioDrive(STORAGE_PASS_BOOT)) {
 			FileLog("Working folder: %s\\X360RemapStudio", g_studioDrive);
 		} else {
-			FileLog("Storage not ready at boot (tried HDD:, Hdd1:, existing folders on OnBoardMU:, INTUSB:, Usb0:, USB sticks Mass0-2) - retrying for 60 s, then X360R: as a last resort");
+			FileLog("Storage not ready at boot - retrying every 2 s for 60 s (install folder, else HDD:, Hdd1:, existing folders on OnBoardMU:, INTUSB:, USB sticks Mass0-2, then X360R: as a last resort)");
 		}
 
 		// --- Traçage pas-a-pas de l'initialisation (2026-08-22) ---
@@ -11324,10 +12063,12 @@ BOOL APIENTRY DllMain(HANDLE Handle, DWORD Reason, PVOID Reserved) {
 		BootStep("Step 4/7: settings read (boot protocol, dbgprint, notifications, language)");
 
 		if (isDevkit) {
+			g_hidAddDeviceAddr = 0x8011AE38;
 			HidAddDeviceDetour = Detour((void*)0x8011AE38, (void*)HidAddDeviceHook); // 7D 88 02 A6 ? ? ? ? 94 21 ? ? 7C 7C 1B 78 ? ? ? ? 7C 7F 1B 79
 			HidRemoveDeviceDetour = Detour((void*)0x8011ADF8, (void*)HidRemoveDeviceHook); // 81 63 ? ? 39 40 ? ? 39 20 ? ? 99 4B
 		}
 		else {
+			g_hidAddDeviceAddr = 0x800E4D68;
 			HidAddDeviceDetour = Detour((void*)0x800E4D68, (void*)HidAddDeviceHook); // 7D 88 02 A6 ? ? ? ? 94 21 ? ? 7C 7B 1B 78 ? ? ? ? 7C 7F 1B 79
 			HidRemoveDeviceDetour = Detour((void*)0x800E4D28, (void*)HidRemoveDeviceHook); // 81 63 ? ? 39 40 ? ? 39 20 ? ? 99 4B
 		}

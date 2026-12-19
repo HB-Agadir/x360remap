@@ -416,6 +416,27 @@ bool ApplyPadMacrosForGame(uint16_t vid, uint16_t pid, uint32_t titleId, const P
     return SaveMappingsToFile(configPath);
 }
 
+bool CreatePadEntry(uint16_t vid, uint16_t pid, const HidAxisMapEntry* axes, int count, const char* configPath) {
+    if (count <= 0 || !LoadMappingsForUpdate(configPath))
+        return false;
+    HidDeviceMapping* m = FindDynamicMapping(vid, pid);
+    if (m && m->axisMapCount > 0) return true;
+    if (!m) {
+        HidDeviceMapping fresh = {};
+        fresh.vendorId = vid;
+        fresh.productId = pid;
+        fresh.sensitivityCurveExponent = 1.0f;
+        g_dynamicMappings.push_back(fresh);
+        m = &g_dynamicMappings.back();
+    }
+    std::unique_ptr<DynamicMappingData> data(new DynamicMappingData());
+    data->axisEntries.assign(axes, axes + count);
+    m->axisMap = data->axisEntries.data();
+    m->axisMapCount = static_cast<uint8_t>(data->axisEntries.size());
+    g_dynamicData.push_back(std::move(data));
+    return SaveMappingsToFile(configPath);
+}
+
 bool ApplyPadStick(uint16_t vid, uint16_t pid, bool invertRY, int deadzone) {
     return ApplyPadStick(vid, pid, invertRY, deadzone, kDefaultConfigPath);
 }

@@ -239,7 +239,7 @@ std::vector<std::string> Columns(const std::string& sql, int& rowidAlias) {
 
 struct TitleCb {
     const Db* db;
-    int colId, colName, rowidAlias;
+    int colId, colName, rowidAlias, colDir;
     std::vector<AuroraTitle>* out;
     void operator()(const std::vector<unsigned char>& payload, int64_t rowid) {
         std::vector<Val> v;
@@ -253,8 +253,14 @@ struct TitleCb {
         else if (vi.kind == 3) tid = (uint32_t)strtoul(vi.s.c_str(), 0, 16);   // "4D5307E6" ou "0x..."
         if (tid == 0 || v[colName].kind != 3 || v[colName].s.empty()) return;
         for (size_t i = 0; i < out->size(); i++)
-            if ((*out)[i].titleId == tid) return;              // plusieurs disques : un seul
+            if ((*out)[i].titleId == tid) {                    // plusieurs disques : un seul
+                // a copy on the console wins over the NetISO one (served by the PC)
+                if (colDir >= 0 && (int)v.size() > colDir && v[colDir].kind == 3 && (*out)[i].dir.compare(0, 8, "\\NetISO\\") == 0)
+                    (*out)[i].dir = v[colDir].s;
+                return;
+            }
         AuroraTitle t; t.titleId = tid; t.name = v[colName].s;
+        if (colDir >= 0 && (int)v.size() > colDir && v[colDir].kind == 3) t.dir = v[colDir].s;
         out->push_back(t);
     }
 };
@@ -301,10 +307,8 @@ void DecodeBc3Block(const unsigned char* s, unsigned char* dst, size_t stride) {
 
 } // namespace
 
-bool ReadAuroraTitles(const unsigned char* data, size_t len, std::vector<AuroraTitle>& out) {
-    out.clear();
+static bool OpenDb(const unsigned char* data, size_t len, Db& db, std::vector<Table>& tables) {
     if (!data || len < 512 || memcmp(data, "SQLite format 3", 16) != 0) return false;
-    Db db;
     db.p = data; db.len = len;
     db.pageSize = Be16(data + 16);
     if (db.pageSize == 1) db.pageSize = 65536;
@@ -312,28 +316,76 @@ bool ReadAuroraTitles(const unsigned char* data, size_t len, std::vector<AuroraT
     db.usable = db.pageSize - data[20];
     db.enc = (int)Be32(data + 56);
     if (db.enc < 1 || db.enc > 3) db.enc = 1;
-
-    std::vector<Table> tables;
     SchemaCb sc; sc.db = &db; sc.tables = &tables;
     WalkTable(db, 1, sc, 0);
+    return true;
+}
+
+namespace {
+struct ItemCb {
+    const Db* db;
+    int colTitle, colDir;
+    std::string folder;   // lower case
+    std::vector<AuroraItem>* out;
+    void operator()(const std::vector<unsigned char>& payload, int64_t rowid) {
+        std::vector<Val> v;
+        if (!DecodeRecord(*db, payload, v)) return;
+        if ((int)v.size() <= (colTitle > colDir ? colTitle : colDir) || v[colDir].kind != 3) return;
+        const std::string dir = Lower(v[colDir].s);
+        if (dir.substr(dir.find_last_of('\\') + 1) != folder) return;   // npos + 1 = 0: no backslash
+        AuroraItem it;
+        it.titleId = v[colTitle].kind == 1 ? (uint32_t)v[colTitle].i : 0;
+        it.id = (uint32_t)rowid;
+        out->push_back(it);
+    }
+};
+}
+
+void ReadAuroraItems(const unsigned char* data, size_t len, const std::string& folder, std::vector<AuroraItem>& out) {
+    out.clear();
+    Db db;
+    std::vector<Table> tables;
+    if (!OpenDb(data, len, db, tables)) return;
+    for (size_t t = 0; t < tables.size(); t++) {
+        if (Lower(tables[t].name) != "contentitems") continue;
+        ItemCb cb;
+        int alias = -1;
+        cb.db = &db; cb.colTitle = cb.colDir = -1; cb.folder = Lower(folder); cb.out = &out;
+        const std::vector<std::string> cols = Columns(tables[t].sql, alias);
+        for (size_t c = 0; c < cols.size(); c++) {
+            if (Lower(cols[c]) == "titleid") cb.colTitle = (int)c;
+            if (Lower(cols[c]) == "directory") cb.colDir = (int)c;
+        }
+        if (cb.colTitle < 0 || cb.colDir < 0 || alias < 0) return;   // alias: Id is the row number
+        WalkTable(db, tables[t].root, cb, 0);
+        return;
+    }
+}
+
+bool ReadAuroraTitles(const unsigned char* data, size_t len, std::vector<AuroraTitle>& out) {
+    out.clear();
+    Db db;
+    std::vector<Table> tables;
+    if (!OpenDb(data, len, db, tables)) return false;
 
     // Table qui a a la fois TitleId et TitleName ; on prefere "ContentItems".
-    int best = -1, bestId = -1, bestName = -1, bestAlias = -1, bestScore = -1;
+    int best = -1, bestId = -1, bestName = -1, bestAlias = -1, bestScore = -1, bestDir = -1;
     for (size_t t = 0; t < tables.size(); t++) {
         int alias = -1;
         std::vector<std::string> cols = Columns(tables[t].sql, alias);
-        int ci = -1, cn = -1;
+        int ci = -1, cn = -1, cd = -1;
         for (size_t c = 0; c < cols.size(); c++) {
             const std::string l = Lower(cols[c]);
             if (l == "titleid") ci = (int)c;
             if (l == "titlename") cn = (int)c;
+            if (l == "directory") cd = (int)c;
         }
         if (ci < 0 || cn < 0) continue;
         const int score = (Lower(tables[t].name).find("content") != std::string::npos) ? 2 : 1;
-        if (score > bestScore) { best = (int)t; bestId = ci; bestName = cn; bestAlias = alias; bestScore = score; }
+        if (score > bestScore) { best = (int)t; bestId = ci; bestName = cn; bestAlias = alias; bestScore = score; bestDir = cd; }
     }
     if (best < 0) return false;
-    TitleCb tc; tc.db = &db; tc.colId = bestId; tc.colName = bestName; tc.rowidAlias = bestAlias; tc.out = &out;
+    TitleCb tc; tc.db = &db; tc.colId = bestId; tc.colName = bestName; tc.rowidAlias = bestAlias; tc.colDir = bestDir; tc.out = &out;
     WalkTable(db, tables[best].root, tc, 0);
     return true;
 }

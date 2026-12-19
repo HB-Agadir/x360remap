@@ -44,6 +44,7 @@
 #include "ui_mapping.h" // ECRAN PARTAGE avec la previsualisation - voir preview/LISEZ-MOI.md
 #include "ui_glossy.h"     // page Clavier & souris "glossy" (2026-09-24)
 #include "overlay_preview.h"   // apercu de l'affichage en jeu (page Affichage en jeu)
+#include "console_art.h"   // console line art, USB port assistant (2026-12-04)
 #include "glossy_assets.h" // ses textures PNG embarquees
 #include "aurora_library.h" // noms exacts + pochettes des jeux (page Profils de jeux)
 #include "plugin_diag.h"    // plugin not running: cause read from launch.ini
@@ -51,6 +52,10 @@
 #include "report_send.h"    // its HTTP send
 #include "live_input_read.h" // mouse / keyboard from the plugin's memory (2026-11-30)
 #include "camera_file.h"
+#include "camera_learn.h"   // kCamKnownLines: cameras built in the plugin
+#include "usb_port_map.h"  // learned USB ports: new port = report page offered (2026-12-03)
+#include "install_path.h" // working folder where the Studio is installed (2026-12-03)
+#include "console_model.h" // Fat / Slim / E from the SMC, for the report (2026-12-03)
 #include <algorithm>
 
 // XexUtils - vendorise dans XexUtils/ (voir
@@ -95,6 +100,7 @@
 #include "../XexUtils/src/Input.h"
 #include "../XexUtils/src/Xam.h"
 #include "../XexUtils/src/Filesystem.h"
+#include "../XexUtils/src/Kernel.h"   // XexExecutableModuleHandle, LDR_DATA_TABLE_ENTRY (install folder)
 
 // --- Log persistant cote appli --------------------------------------------
 // Demande utilisateur du 2026-08-02 : "un systeme plus robuste de
@@ -229,6 +235,8 @@ static IDirect3DDevice9* g_device = nullptr;
 
 static IDirect3DTexture9* g_glossyTex[GA_COUNT];
 static UiSkinTex          g_glossySkinTex[GA_COUNT];
+static IDirect3DTexture9* g_consoleArtD3d[CONSOLE_ART_COUNT];
+static UiSkinTex          g_consoleArtTex[CONSOLE_ART_COUNT];
 // Onglet choisi depuis la page glossy (elle dessine sa propre barre d'onglets).
 static int                g_glossyTabOut = 0;
 
@@ -246,6 +254,7 @@ static CalibrationSession* g_calib = nullptr;
 // "Demarrer la calibration".
 static bool g_calibPageOpen = false;
 // Sortie vers le tableau de bord (2026-09-26) : Echap deux fois.
+static bool g_gameSheetOpen = false, g_gameSheetClose = false;   // Games page: a game is open / B asks to close it
 static bool g_gamesRenaming = false;    // saisie du nom d'un jeu en cours (Echap = annuler)
 static bool g_exitToDashboard = false;
 
@@ -1411,6 +1420,7 @@ static void DrawProfilesTab() {
 // Buttons of every pad this frame, after the stick-as-D-pad step (2026-11-30: B quits).
 static WORD g_navButtons = 0;
 
+static bool g_descTyping = false;   // the USB keyboard types the Health Check description
 static void UpdateGamepadNavigation(ImGuiIO& io) {
     XexUtils::Input::Gamepad* pad = XexUtils::Input::GetInput(0);
 
@@ -1463,7 +1473,7 @@ static void UpdateGamepadNavigation(ImGuiIO& io) {
     // Frozen until every button is up, so the held press does not click "Confirm" next.
     {
         static bool s_holdNav = false;
-        const bool capturing = UiGlossyPadCapturing() || g_manualSession != nullptr;
+        const bool capturing = UiGlossyPadCapturing() || g_manualSession != nullptr || g_descTyping;
         if (capturing) s_holdNav = true;
         if (s_holdNav) {
             if (!capturing && b == 0) s_holdNav = false;
@@ -1997,7 +2007,7 @@ static void DrawHowItWorksTab() {
 // Version affichee sur la page Soutenir. A incrementer a chaque release
 // publiee - c'est aussi ce que l'utilisateur lira pour savoir s'il doit
 // mettre a jour.
-static const char* kAppVersion = "1.4.2-pre";
+static const char* kAppVersion = "1.4.3";
 
 // Une "carte" de la page Soutenir : titre d'intention, sous-titre, et la
 // valeur concrete (email/URL) protegee par son hash. Voir DrawSupportTab
@@ -2768,8 +2778,29 @@ static bool FileExistsA(const char* path) {
     return GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES;
 }
 
+// Studio installed on a USB stick or internal memory (2026-12-03, HB): "hdd:" then points to
+// its install folder, so every "HDD:\X360RemapStudio\..." path stays as is and nothing is
+// created on the hard drive. The real hard drive (launch.ini, Aurora) is "x360rhdd:".
+static bool g_studioOffHdd = false;
+static char g_studioHomePath[160] = "";
+static std::string RealHdd(const std::string& p) {
+    if (g_studioOffHdd && p.size() >= 4 && _strnicmp(p.c_str(), "hdd:", 4) == 0) return "x360rhdd:" + p.substr(4);
+    return p;
+}
+
+// No __try in a function with C++ objects to unwind (C2712): its own function.
+static void ReadStudioHomePath() {
+    __try {
+        LDR_DATA_TABLE_ENTRY* self = XexExecutableModuleHandle ? (LDR_DATA_TABLE_ENTRY*)*XexExecutableModuleHandle : nullptr;
+        if (self && self->FullDllName.Buffer)
+            IpNarrow(self->FullDllName.Buffer, self->FullDllName.Length, g_studioHomePath, sizeof(g_studioHomePath));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_studioHomePath[0] = '\0';
+    }
+}
+
 static bool PdFileExists(const std::string& path) {   // for DiagnoseLaunchIni
-    return FileExistsA(path.c_str());
+    return FileExistsA(RealHdd(path).c_str());
 }
 
 static bool ReadWholeFile(const std::string& path, std::vector<unsigned char>& out) {
@@ -2820,7 +2851,7 @@ static bool ReadLaunchIni(std::string& text, std::string& where) {
                            "HDD:\\launch.ini", "HDD:\\DashLaunch\\launch.ini" };
     for (size_t i = 0; i < sizeof(inis) / sizeof(inis[0]); i++) {
         std::vector<unsigned char> raw;
-        if (ReadWholeFile(inis[i], raw) && !raw.empty()) { text.assign(raw.begin(), raw.end()); where = inis[i]; return true; }
+        if (ReadWholeFile(RealHdd(inis[i]), raw) && !raw.empty()) { text.assign(raw.begin(), raw.end()); where = inis[i]; return true; }
     }
     return false;
 }
@@ -2838,12 +2869,31 @@ static std::string LivePluginName() {
     return "X360Remap.xex";
 }
 
+// A file of the plugin's working folder (2026-12-03, HB: reports came with an empty log, read
+// from the Studio's folder while the plugin wrote elsewhere). The plugin says where it is (info
+// block, live_input.h); "HDD:\X360RemapStudio\" when it does not (not running, older plugin).
+static std::string PluginFile(const char* name) {
+    static std::string s_plugin, s_mounted;
+    if (s_plugin.empty()) s_plugin = LivePluginName();
+    std::string folder, drive, tail;
+    if (ReadPluginInfo(s_plugin.c_str(), folder, drive, tail) && !folder.empty()) {
+        if (folder != s_mounted) {
+            if (!s_mounted.empty()) XexUtils::Fs::UnmountPath("x360rplug:");
+            s_mounted = SUCCEEDED(XexUtils::Fs::MountPath("x360rplug:", folder)) ? folder : std::string();
+            AppLog("Plugin working folder: %s (%s)%s", folder.c_str(), drive.c_str(), s_mounted.empty() ? " - link FAILED" : "");
+        }
+        if (!s_mounted.empty()) return std::string("x360rplug:\\X360RemapStudio\\") + name;
+    }
+    return std::string("HDD:\\X360RemapStudio\\") + name;
+}
+
 static bool FindAuroraRoot(std::string& root) {
     // 1) Le plus direct (idee HB) : le tableau de bord que DashLaunch lance,
     //    lu dans son launch.ini. Verifie ensuite comme les autres candidats.
     {
         std::string ini, where, dir;
         if (ReadLaunchIni(ini, where) && DashboardDirFromLaunchIni(ini, dir)) {
+            dir = RealHdd(dir);
             if (IsAuroraRoot(dir)) { root = dir; AppLog("Aurora found via %s", where.c_str()); return true; }
             AppLog("%s: dashboard %s (no Data\\Databases\\content.db)", where.c_str(), dir.c_str());
         }
@@ -2852,10 +2902,10 @@ static bool FindAuroraRoot(std::string& root) {
     const char* known[] = { "HDD:\\App\\Aurora", "HDD:\\Apps\\Aurora", "HDD:\\Aurora",
                             "HDD:\\Aurora0.7b", "HDD:\\Dashboards\\Aurora", "HDD:\\Homebrew\\Aurora" };
     for (size_t i = 0; i < sizeof(known) / sizeof(known[0]); i++)
-        if (IsAuroraRoot(known[i])) { root = known[i]; return true; }
-    std::vector<std::string> lvl1 = ListSubdirs("HDD:");
+        if (IsAuroraRoot(RealHdd(known[i]))) { root = RealHdd(known[i]); return true; }
+    std::vector<std::string> lvl1 = ListSubdirs(RealHdd("HDD:"));
     for (size_t i = 0; i < lvl1.size(); i++) {
-        const std::string a = std::string("HDD:\\") + lvl1[i];
+        const std::string a = RealHdd("HDD:\\") + lvl1[i];
         if (IsAuroraRoot(a)) { root = a; return true; }
         std::vector<std::string> lvl2 = ListSubdirs(a);
         for (size_t k = 0; k < lvl2.size(); k++) {
@@ -2964,23 +3014,31 @@ static const char* kPadTutorialPath = "HDD:\\X360RemapStudio\\pad_tutorial_seen.
 // Problem report (2026-11-30): the plugin wrote the first problem line of a session to
 // X360Remap_report_pending.txt; at start the Studio shows the report page instead of the
 // normal page. "Send" writes X360Remap_report.txt, then POSTs it (report_send.cpp).
-static const char* kReportPendingPath = "HDD:\\X360RemapStudio\\X360Remap_report_pending.txt";
 static const char* kReportNeverPath   = "HDD:\\X360RemapStudio\\report_never.txt";
 static const char* kReportOutPath     = "HDD:\\X360RemapStudio\\X360Remap_report.txt";
 static int s_reportState = -1;   // -1 not checked yet, 0 hidden, 1 shown
 static std::string s_reportLine;
 static bool s_reportManual = false;   // opened with "Send a report" (2026-12-01): no pending file
 
+static const char* kPortsSeenPath = "HDD:\\X360RemapStudio\\usb_ports_asked.txt";
+// A USB port the plugin had not seen before (2026-12-03, HB: a small, discreet message, not
+// the report page): one line over the info bar for 20 s, offering the port assistant. Shown
+// once per new port (count kept in kPortsSeenPath).
+static DWORD s_toastUntil = 0, s_toastCheck = 0;
+static char s_toastText[256];
+
 static bool ReportPageWanted() {
     if (s_reportState >= 0) return s_reportState == 1;
     s_reportState = 0;
     std::vector<unsigned char> raw;
-    if (GetFileAttributesA(kReportNeverPath) == INVALID_FILE_ATTRIBUTES && ReadWholeFile(kReportPendingPath, raw) && !raw.empty()) {
+    // The plugin writes the pending file in ITS folder (2026-12-03).
+    if (GetFileAttributesA(kReportNeverPath) == INVALID_FILE_ATTRIBUTES && ReadWholeFile(PluginFile("X360Remap_report_pending.txt"), raw) && !raw.empty()) {
         s_reportLine = PrTrimEol(std::string(raw.begin(), raw.end()));
         s_reportState = 1;
         AppLog("Studio: problem report pending - page shown (%s)", s_reportLine.c_str());
+        return true;
     }
-    return s_reportState == 1;
+    return false;
 }
 
 static std::string ReadText(const char* path) {
@@ -2989,33 +3047,372 @@ static std::string ReadText(const char* path) {
     return std::string(raw.begin(), raw.end());
 }
 
+// Health Check (2026-12-06, HB): what Troubleshooting shows, read every 2 s while it is shown.
+static int ModelPortCount() {
+    BYTE in[0x10] = { 0 }, o[0x10] = { 0 };
+    in[0] = 0x12;   // SMC version: byte 1 = board (console_model.h)
+    HalSendSMCMessage(in, o);
+    const char* fam = ConsoleFamily(o[1]);
+    return !strcmp(fam, "Fat") ? 3 : !strcmp(fam, "Slim") ? 5 : !strcmp(fam, "E") ? 4 : 0;   // same as the port assistant
+}
+
+static void ReadPortMap(UpmMap& m);   // below, with the port assistant
+static int s_healthLastSend = 0;   // 0 nothing yet, 1 sent, 2 failed
+// The player's description, typed on the Xbox keyboard (XShowKeyboardUI, 2026-12-06, HB).
+static std::string s_healthDesc;
+static XOVERLAPPED s_kbOv;
+static WCHAR s_kbResult[256], s_kbDefault[256], s_kbTitle[64], s_kbHint[160];
+static bool s_kbOpen = false;
+static void OpenDescriptionKeyboard() {
+    if (s_kbOpen) return;
+    PrUtf16FromUtf8(s_healthDesc.c_str(), (unsigned short*)s_kbDefault, 256);
+    PrUtf16FromUtf8(Tr(STR_HC_KB_TITLE), (unsigned short*)s_kbTitle, 64);
+    PrUtf16FromUtf8(Tr(STR_HC_KB_DESC), (unsigned short*)s_kbHint, 160);
+    memset(&s_kbOv, 0, sizeof(s_kbOv));
+    memset(s_kbResult, 0, sizeof(s_kbResult));
+    const DWORD r = XShowKeyboardUI(0, VKBD_DEFAULT, s_kbDefault, s_kbTitle, s_kbHint, s_kbResult, 256, &s_kbOv);
+    s_kbOpen = (r == ERROR_IO_PENDING);
+    AppLog("Studio: Health Check - Xbox keyboard %s (%u)", s_kbOpen ? "opened" : "NOT opened", (unsigned)r);
+}
+static void PollDescriptionKeyboard() {
+    if (!s_kbOpen || !XHasOverlappedIoCompleted(&s_kbOv)) return;
+    s_kbOpen = false;
+    const DWORD r = XGetOverlappedResult(&s_kbOv, NULL, FALSE);
+    if (r == ERROR_SUCCESS) {
+        s_healthDesc = PrUtf8FromUtf16((const unsigned short*)s_kbResult);
+        UiGlossySetDescription(s_healthDesc.c_str());
+    }
+    AppLog("Studio: Health Check - Xbox keyboard closed (%u), %u bytes of description", (unsigned)r, (unsigned)s_healthDesc.size());
+}
+// HB, 2026-12-06: with a USB keyboard, type straight into the field like on a PC, not
+// letter by letter on the Xbox keyboard. The pad navigation is frozen meanwhile (the
+// plugin also turns those keys into pad buttons); Enter or Esc ends it.
+static bool UsbKeyboardPlugged() {
+    if (!g_lastSnapshot.valid || !g_lastSnapshot.hasDevs) return false;
+    for (int i = 0; i < g_lastSnapshot.devCount && i < 8; i++)
+        if (g_lastSnapshot.devType[i] == 'k') return true;
+    return false;
+}
+// One press. queued = from the plugin's key queue (R4, with Shift / AltGr); else the older
+// plugin's single held key (no Shift: digits on the digit row, no accents).
+static void TypeDescriptionKey(int key, unsigned mods, bool queued, int& dead) {
+    if (key == 0x28 || key == 0x58 || key == 0x29) {   // Enter, keypad Enter, Esc
+        g_descTyping = false;
+        AppLog("Studio: Health Check - typing done, %u bytes of description", (unsigned)s_healthDesc.size());
+    } else if (key == 0x2A) {   // Backspace, a whole UTF-8 character
+        while (!s_healthDesc.empty() && (s_healthDesc[s_healthDesc.size() - 1] & 0xC0) == 0x80) s_healthDesc.erase(s_healthDesc.size() - 1);
+        if (!s_healthDesc.empty()) s_healthDesc.erase(s_healthDesc.size() - 1);
+    } else {
+        const bool azerty = GetLanguage() == LANG_FR;   // shortcut: layout from the Studio's language, add a choice if testers need it
+        std::string t;
+        if (queued) t = PrKeyText(key, mods, azerty, dead);
+        else if (const char c = PrHidChar(key, azerty)) t = c;
+        if (s_healthDesc.size() + t.size() <= 250) s_healthDesc += t;
+    }
+}
+static void TypeDescription() {
+    static int s_prev = -1, s_dead = 0;
+    static unsigned s_keyLast = 0;
+    static const std::string s_plugin = LivePluginName();
+    unsigned short q[32];
+    const int nq = ReadPluginKeys(s_plugin.c_str(), s_keyLast, q, 32);   // read even when not typing: old presses never replay
+    const int key = g_lastSnapshot.valid ? g_lastSnapshot.keyCode : -1;
+    const bool edge = key > 0 && key != s_prev;   // one press = one character, a held key is not new
+    s_prev = key;
+    static bool s_was = false;
+    const bool fresh = g_descTyping && !s_was;   // the press that opened the field (a key mapped to A) is not text
+    s_was = g_descTyping;
+    if (!g_descTyping) { s_dead = 0; return; }
+    if (fresh) {
+        s_dead = 0;
+    } else if (nq >= 0) {
+        for (int i = 0; i < nq && g_descTyping; i++) TypeDescriptionKey(q[i] & 0xFF, q[i] >> 8, true, s_dead);
+    } else if (edge) {
+        TypeDescriptionKey(key, 0, false, s_dead);
+    }
+    UiGlossySetDescription(g_descTyping ? (s_healthDesc + (((GetTickCount() / 500) & 1) ? "|" : " ")).c_str() : s_healthDesc.c_str());
+}
+static void UpdateHealth() {
+    static DWORD s_last = 0;
+    static std::string s_ver;
+    static int s_total = -1;
+    const DWORD now = GetTickCount();
+    if (s_last != 0 && now - s_last < 2000) return;
+    s_last = now;
+    GlossyHealth h;
+    memset(&h, 0, sizeof(h));
+    std::string folder, drive, tail;
+    h.plugin = ReadPluginInfo(LivePluginName().c_str(), folder, drive, tail);
+    if (s_ver.empty()) {
+        s_ver = PrPluginVersion(ReadText(PluginFile("X360Remap_plugin.log").c_str()));
+        if (s_ver.empty()) s_ver = PrPluginVersion(tail);
+    }
+    strncpy(h.pluginVer, s_ver.c_str(), sizeof(h.pluginVer) - 1);
+    h.sameVer = !s_ver.empty() && s_ver == kAppVersion;
+    h.xbdm = GetModuleHandleA("xbdm.xex") != NULL;
+    h.net = NetLinkUp();
+    UpmMap m;
+    ReadPortMap(m);
+    h.portsSeen = UpmPortCount(&m);
+    if (s_total < 0) s_total = ModelPortCount();
+    h.portsTotal = s_total;
+    h.lastSend = s_healthLastSend;
+    UiGlossySetHealth(h);
+}
+
+// Builds the report, saves it, POSTs it (2026-11-30; split out 2026-12-06 for the Health Check).
+static bool SendReportNow(unsigned choices) {
+    std::string cur = ReadText(PluginFile("X360Remap_plugin.log").c_str());
+    const std::string prev = ReadText(PluginFile("X360Remap_plugin_previous.log").c_str());
+    std::string folder, drive, memTail;
+    const bool running = ReadPluginInfo(LivePluginName().c_str(), folder, drive, memTail);
+    if (cur.empty()) cur = memTail;   // no file where we looked: the plugin's memory copy
+    const std::string& log = PrPickLog(s_reportLine, cur, prev);
+    std::string report = BuildProblemReport(s_reportLine, log, kAppVersion, 80);
+    report.insert(report.find('\n') + 1, PrReporterLines(ReadText(PluginFile("reporter.txt").c_str())));   // who sends it (Windows Studio settings)
+    // What the player saw (Health Check chips, 2026-12-06): a freeze stops the log, the player does not.
+    std::string seen = PrChoices(choices);
+    if (!s_healthDesc.empty()) seen += (seen.empty() ? "" : "\n") + std::string("description: ") + s_healthDesc;
+    PrAddSection(report, "what the player saw", seen.empty() ? seen : seen + "\n");
+    // Where everything is, and every USB plug of the session (2026-12-03, HB).
+    BYTE smcIn[0x10] = { 0 }, smc[0x10] = { 0 };
+    smcIn[0] = 0x12;   // SMC version: byte 1 = board (console_model.h)
+    HalSendSMCMessage(smcIn, smc);
+    char setup[768];
+    _snprintf(setup, sizeof(setup) - 1,
+              "Console: %s (%s), SMC type 0x%02X version %u.%u\n"
+              "Kernel: %u\nStudio xex: %s\nStudio folder: %s\nPlugin: %s, folder %s (%s)\n",
+              ConsoleBoardName(smc[1]), ConsoleFamily(smc[1]), smc[1], smc[2], smc[3],
+              (unsigned)XboxKrnlVersion->Build, g_studioHomePath,
+              g_studioOffHdd ? "next to the Studio (not the hard drive)" : "HDD:\\X360RemapStudio",
+              running ? "running" : "NOT found in memory", folder.empty() ? "?" : folder.c_str(),
+              drive.empty() ? "?" : drive.c_str());
+    setup[sizeof(setup) - 1] = 0;
+    PrAddSection(report, "setup", setup);
+    PrAddSection(report, "usb_port_map.txt", ReadText(PluginFile("usb_port_map.txt").c_str()));
+    PrAddSection(report, "usb_port_names.txt (port assistant)", ReadText(PluginFile("usb_port_names.txt").c_str()));
+    static const char* const kUsbKeys[] = { "Console:", "Installed at", "Working folder", "Storage", "USB report", "USB port",
+                                            "HidAddDevice.", "Device name", "ready." };
+    PrAddSection(report, "USB and folder lines (whole plugin log)",
+                 PrPickLines(log.empty() ? memTail : log, kUsbKeys, sizeof(kUsbKeys) / sizeof(kUsbKeys[0]), 150));
+    std::string ini, iniWhere;
+    if (ReadLaunchIni(ini, iniWhere)) PrAddSection(report, ("launch.ini plugins (" + iniWhere + ")").c_str(), PrLaunchIniPlugins(ini));
+    else PrAddSection(report, "launch.ini", "not found\n");
+    PrAddSection(report, "end of X360Remap_studio.log", PrTail(ReadText("HDD:\\X360RemapStudio\\X360Remap_studio.log"), 40));
+    PrClamp(report, 63 * 1024);
+    std::ofstream f(kReportOutPath, std::ios::binary | std::ios::trunc);
+    bool ok = f.is_open();
+    if (ok) { f.write(report.data(), (std::streamsize)report.size()); ok = f.good(); f.close(); }
+    std::string why;
+    const bool sent = SendProblemReport(report, why);
+    if (sent && !s_reportManual) DeleteFileA(PluginFile("X360Remap_report_pending.txt").c_str());   // kept when not sent: the page comes back next time
+    AppLog("Studio: problem report %s, %s (%u bytes) %s", ok ? "saved" : "NOT saved", sent ? "sent" : "NOT sent",
+           (unsigned int)report.size(), why.c_str());
+    XexUtils::Xam::XNotify(Tr(sent ? STR_REPORT_SENT_OK : STR_REPORT_SENT_FAIL));
+    s_healthLastSend = sent ? 1 : 2;
+    return sent;
+}
+
 static void DrawReportPage(float screenW, float screenH) {
     const int c = DrawUiGlossyReport(s_reportLine.c_str(), screenW, screenH);
     if (c == 0) return;
     s_reportState = 0;
     if (c == 1) {
-        const std::string cur = ReadText("HDD:\\X360RemapStudio\\X360Remap_plugin.log");
-        const std::string prev = ReadText("HDD:\\X360RemapStudio\\X360Remap_plugin_previous.log");
-        const std::string report = BuildProblemReport(s_reportLine, PrPickLog(s_reportLine, cur, prev), kAppVersion, 80);
-        std::ofstream f(kReportOutPath, std::ios::binary | std::ios::trunc);
-        bool ok = f.is_open();
-        if (ok) { f.write(report.data(), (std::streamsize)report.size()); ok = f.good(); f.close(); }
-        std::string why;
-        const bool sent = SendProblemReport(report, why);
-        if (sent && !s_reportManual) DeleteFileA(kReportPendingPath);   // kept when not sent: the page comes back next time
-        AppLog("Studio: problem report %s, %s (%u bytes) %s", ok ? "saved" : "NOT saved", sent ? "sent" : "NOT sent",
-               (unsigned int)report.size(), why.c_str());
-        XexUtils::Xam::XNotify(sent ? "Rapport envoye, merci !" :
-                               "Envoi impossible (pas de reseau ?) - rapport garde, la page reviendra");
+        SendReportNow(0);
     } else if (c == 3 && !s_reportManual) {
         std::ofstream f(kReportNeverPath, std::ios::binary | std::ios::trunc);
-        DeleteFileA(kReportPendingPath);
+        DeleteFileA(PluginFile("X360Remap_report_pending.txt").c_str());
         AppLog("Studio: problem report - never ask again%s", f.is_open() ? "" : " (NOT saved)");
     } else {
         AppLog("Studio: problem report - later");
     }
     s_reportManual = false;
 }
+
+// USB port assistant (2026-12-03, HB: guided like the wizard). Troubleshooting > Map your USB
+// ports, or the new-port toast. One step per physical port of this model (SMC 0x12: Fat 2 front +
+// 1 rear, Slim 2 + 3, E 2 + 2); the plugin writes usb_port_map.txt at each plug and the step takes
+// the port whose plug count grew. The result, usb_port_names.txt ("3:0 front-right",
+// "2:1 occupied"), is read by the plugin's boot reset: an occupied port is never reset.
+static const char* const kStepKeys[5] = { "front-right", "front-left", "rear-1", "rear-2", "rear-3" };
+static bool s_pwOpen = false;
+static GlossyPortWizard s_pw;
+static UpmMap s_pwBefore;
+static DWORD s_pwRead = 0, s_pwStepAt = 0;
+static unsigned s_pwOccupied[8][2];
+static int s_pwOccupiedN = 0;
+
+static void ReadPortMap(UpmMap& m) {
+    UpmParse(ReadText(PluginFile("usb_port_map.txt").c_str()).c_str(), &m);
+}
+
+static void PwSetFamily(int family) {
+    s_pw.family = family;
+    s_pw.stepCount = family == 1 ? 3 : family == 3 ? 4 : 5;
+}
+
+// Ports a previous run named (usb_port_names.txt): shown done at once, the assistant starts at the
+// first step still to do (2026-12-18, HB: known ports did not show as already recognized).
+static void PwLoadNames() {
+    const std::string t = ReadText(PluginFile("usb_port_names.txt").c_str());
+    size_t at = 0;
+    while (at < t.size()) {
+        size_t end = t.find('\n', at);
+        if (end == std::string::npos) end = t.size();
+        unsigned c = 9, p = 9;
+        char key[24] = "";
+        if (sscanf(t.substr(at, end - at).c_str(), "%u:%u %23s", &c, &p, key) == 3 && c < UPM_CTRL && p < UPM_PORTS) {
+            if (!strcmp(key, "occupied") && s_pwOccupiedN < 8) {
+                s_pwOccupied[s_pwOccupiedN][0] = c;
+                s_pwOccupied[s_pwOccupiedN][1] = p;
+                s_pwOccupiedN++;
+            }
+            for (int i = 0; i < s_pw.stepCount; i++)
+                if (!strcmp(key, kStepKeys[i])) { s_pw.state[i] = 1; _snprintf(s_pw.port[i], sizeof(s_pw.port[i]) - 1, "%u:%u", c, p); }
+        }
+        at = end + 1;
+    }
+    while (s_pw.step < s_pw.stepCount && s_pw.state[s_pw.step] == 1) s_pw.step++;
+}
+
+static void OpenPortWizard(bool known = true) {
+    memset(&s_pw, 0, sizeof(s_pw));
+    BYTE in[0x10] = { 0 }, o[0x10] = { 0 };
+    in[0] = 0x12;   // SMC version: byte 1 = board (console_model.h)
+    HalSendSMCMessage(in, o);
+    strncpy(s_pw.board, ConsoleBoardName(o[1]), sizeof(s_pw.board) - 1);
+    _snprintf(s_pw.smc, sizeof(s_pw.smc) - 1, "0x%02X v%u.%u", o[1], o[2], o[3]);
+    s_pw.kernel = XboxKrnlVersion->Build;
+    const char* fam = ConsoleFamily(o[1]);
+    PwSetFamily(!strcmp(fam, "Fat") ? 1 : !strcmp(fam, "Slim") ? 2 : !strcmp(fam, "E") ? 3 : 0);
+    if (s_pw.family == 0) s_pw.stepCount = 0;   // the page asks the model first
+    s_pw.sameAs = -1;
+    s_pwOccupiedN = 0;
+    if (known && s_pw.family > 0) PwLoadNames();
+    ReadPortMap(s_pwBefore);
+    s_pwRead = s_pwStepAt = GetTickCount();
+    s_pwOpen = true;
+    AppLog("Studio: USB port assistant opened - %s (%s), SMC %s", s_pw.board, fam, s_pw.smc);
+}
+
+static void PwNextStep(int state, const char* port) {
+    s_pw.state[s_pw.step] = state;
+    strncpy(s_pw.port[s_pw.step], port, sizeof(s_pw.port[0]) - 1);
+    s_pw.step++;
+    while (s_pw.step < s_pw.stepCount && s_pw.state[s_pw.step] == 1) s_pw.step++;   // already named
+    s_pw.sameAs = -1;
+    s_pw.replugHint = false;
+    s_pwStepAt = GetTickCount();
+}
+
+// "In use": every port that holds a device no HID add claimed (the USB stick, a drive; also a
+// built-in one, harmless: those are never reset anyway) and that no step took.
+static void PwMarkOccupied() {
+    unsigned present = 0, owned = 0;
+    char first[8] = "";
+    if (ReadPluginPorts(LivePluginName().c_str(), present, owned)) {
+        for (unsigned b = 0; b < 32; b++) {
+            if (!(present & (1u << b)) || (owned & (1u << b))) continue;
+            char port[8];
+            _snprintf(port, sizeof(port) - 1, "%u:%u", b / UPM_PORTS, b % UPM_PORTS);
+            port[sizeof(port) - 1] = 0;
+            bool taken = false;
+            for (int i = 0; i < s_pw.stepCount && !taken; i++) taken = s_pw.state[i] == 1 && !strcmp(s_pw.port[i], port);
+            for (int i = 0; i < s_pwOccupiedN && !taken; i++) taken = s_pwOccupied[i][0] == b / UPM_PORTS && s_pwOccupied[i][1] == b % UPM_PORTS;
+            if (taken || s_pwOccupiedN >= 8) continue;
+            s_pwOccupied[s_pwOccupiedN][0] = b / UPM_PORTS;
+            s_pwOccupied[s_pwOccupiedN][1] = b % UPM_PORTS;
+            s_pwOccupiedN++;
+            if (!first[0]) strcpy(first, port);
+        }
+    }
+    AppLog("Studio: USB port assistant - step %d in use (%s)", s_pw.step + 1, first[0] ? first : "port not found");
+    PwNextStep(3, first);
+}
+
+static bool PwSave() {
+    std::string out = "# X360Remap USB port names - written by the Studio's port assistant\r\n";
+    char line[48];
+    for (int i = 0; i < s_pw.stepCount; i++)
+        if (s_pw.state[i] == 1) { _snprintf(line, sizeof(line) - 1, "%s %s\r\n", s_pw.port[i], kStepKeys[i]); line[sizeof(line) - 1] = 0; out += line; }
+    for (int i = 0; i < s_pwOccupiedN; i++) {
+        _snprintf(line, sizeof(line) - 1, "%u:%u occupied\r\n", s_pwOccupied[i][0], s_pwOccupied[i][1]);
+        line[sizeof(line) - 1] = 0;
+        out += line;
+    }
+    std::ofstream f(PluginFile("usb_port_names.txt").c_str(), std::ios::binary | std::ios::trunc);
+    const bool ok = f.is_open() && f.write(out.data(), (std::streamsize)out.size()).good();
+    f.close();
+    AppLog("Studio: USB port assistant saved (%s): %s", ok ? "ok" : "NOT saved", out.c_str());
+    return ok;
+}
+
+static void DrawPortWizard(bool pluginAlive, float screenW, float screenH) {
+    s_pw.pluginAlive = pluginAlive;
+    const DWORD now = GetTickCount();
+    if (s_pw.family > 0 && s_pw.step < s_pw.stepCount && now - s_pwRead >= 700) {
+        s_pwRead = now;
+        UpmMap cur;
+        ReadPortMap(cur);
+        const int plug = UpmNewPlug(&s_pwBefore, &cur);
+        s_pwBefore = cur;
+        if (plug >= 0) {
+            char port[8];
+            _snprintf(port, sizeof(port) - 1, "%u:%u", plug / UPM_PORTS, plug % UPM_PORTS);
+            port[sizeof(port) - 1] = 0;
+            s_pw.sameAs = -1;
+            for (int i = 0; i < s_pw.stepCount; i++)
+                if (i != s_pw.step && s_pw.state[i] == 1 && !strcmp(s_pw.port[i], port)) s_pw.sameAs = i;
+            if (s_pw.sameAs < 0) {
+                AppLog("Studio: USB port assistant - %s = %s", kStepKeys[s_pw.step], port);
+                PwNextStep(1, port);
+            }
+        }
+        if (now - s_pwStepAt > 12000) s_pw.replugHint = true;
+    }
+    const int c = DrawUiGlossyPortWizard(s_pw, screenW, screenH);
+    if (c >= 11 && c <= 13) { PwSetFamily(c - 10); PwLoadNames(); s_pwStepAt = now; ReadPortMap(s_pwBefore); AppLog("Studio: USB port assistant - model chosen by the player: %d", c - 10); }
+    else if (c == 1) PwMarkOccupied();
+    else if (c == 2) { AppLog("Studio: USB port assistant - step %d skipped", s_pw.step + 1); PwNextStep(2, ""); }
+    else if (c == 3) OpenPortWizard(false);   // start again: forget the names of the last run
+    else if (c == 4) { s_pwOpen = false; AppLog("Studio: USB port assistant cancelled"); }
+    else if (c == 5 || c == 6) {
+        const bool ok = PwSave();
+        s_pwOpen = false;
+        if (c == 5) {   // the report page (Send / Later) carries the map, the names and the model
+            s_reportLine = "USB port map from the port assistant";
+            s_reportManual = true;
+            s_reportState = 1;
+        } else {
+            XexUtils::Xam::XNotify(ok ? "Carte des ports USB enregistree" : "Carte des ports USB NON enregistree");
+        }
+    }
+}
+
+// Every 5 s: more ports in usb_port_map.txt than last noted = the toast, naming the newest port.
+static void CheckNewPortToast() {
+    const DWORD now = GetTickCount();
+    if (s_toastCheck && now - s_toastCheck < 5000) return;
+    s_toastCheck = now ? now : 1;
+    UpmMap m;
+    ReadPortMap(m);
+    const int ports = UpmPortCount(&m);
+    if (ports <= atoi(ReadText(kPortsSeenPath).c_str())) return;
+    std::ofstream f(kPortsSeenPath, std::ios::binary | std::ios::trunc);
+    f << ports;
+    int newest = -1;
+    for (int i = 0; i < m.n; i++)
+        if (newest < 0 || strcmp(m.e[i].last, m.e[newest].last) > 0) newest = i;
+    char port[8] = "?";
+    if (newest >= 0) _snprintf(port, sizeof(port) - 1, "%u:%u", m.e[newest].ctrl, m.e[newest].port);
+    port[sizeof(port) - 1] = 0;
+    _snprintf(s_toastText, sizeof(s_toastText) - 1, Tr(STR_PW_TOAST_FMT), port);
+    s_toastText[sizeof(s_toastText) - 1] = 0;
+    s_toastUntil = now + 20000;
+    AppLog("Studio: new USB port %s (%d known) - toast shown", port, ports);
+}
+
+static bool ToastShowing() { return s_toastUntil && (long)(s_toastUntil - GetTickCount()) > 0 && !s_pwOpen && s_reportState != 1; }
 
 static void SavePadButtonsNow(const GlossyPadModel& pm, uint16_t vid, uint16_t pid) {
     static PadMacro macros[PAD_MACROS_MAX_CFG];
@@ -3251,6 +3648,37 @@ static void DrawGamesGlossy(int& activeTab, float screenW, float screenH) {
     static GlossyGamesModel gm;
     static std::vector<GlossyGame> s_view;
 
+    // --- covers on demand, at most one per frame, nearest to the centre first. Done before the
+    // page is drawn, so a freed texture is never in this frame's draw list.
+    {
+        int loaded = 0;
+        for (size_t i = 0; i < g_games.size(); i++) if (g_games[i].tex) loaded++;
+        if (loaded > 60) {   // memory: free what is far from the centre
+            for (int i = 0; i < (int)g_games.size(); i++) {
+                bool near_ = false;
+                for (int k = 0; k < gm.visibleCount && !near_; k++) near_ = gm.visible[k] == i;
+                if (!near_ && g_games[i].tex) { g_games[i].tex->Release(); g_games[i].tex = nullptr; g_games[i].tried = false; }
+            }
+        }
+        bool didOne = false;
+        // the large cover first, once the row stands still
+        if (gm.settled && gm.focusGame >= 0 && gm.focusGame < (int)g_games.size() && g_bigTid != g_games[gm.focusGame].tid) {
+            const GameEntry& e = g_games[gm.focusGame];
+            if (g_bigCover) { g_bigCover->Release(); g_bigCover = nullptr; }
+            g_bigTid = e.tid;
+            g_bigCover = LoadCover(e.assetPath, 300, 410, g_bigW, g_bigH, e.tid);
+            didOne = true;
+        }
+        for (int k = 0; k < gm.visibleCount && !didOne; k++) {
+            if (gm.visible[k] >= (int)g_games.size()) continue;
+            GameEntry& e = g_games[gm.visible[k]];
+            if (e.tried) continue;
+            e.tried = true;
+            e.tex = LoadCover(e.assetPath, 128, 176, e.w, e.h, e.tid);
+            didOne = true;
+        }
+    }
+
     // profils : relus si la souris a change (g_profilesLoaded remis a false ailleurs)
     // Nom affiche : celui donne par l'utilisateur (profil) s'il l'a change,
     // sinon le nom exact d'Aurora, sinon "Title ID ...". Un nom de profil qui
@@ -3297,9 +3725,48 @@ static void DrawGamesGlossy(int& activeTab, float screenW, float screenH) {
     gm.gimxMultX = &g_profileGimxMultX; gm.gimxMultY = &g_profileGimxMultY;
     gm.gimxExp = &g_profileGimxExp;     gm.gimxFilter = &g_profileGimxFilter; gm.gimxBuffer = &g_profileGimxBuffer;
     if (gm.selected >= gm.gameCount) gm.selected = -1;
-    const bool sel = gm.selected >= 0;
-    gm.bigCover = (sel && g_bigTid == s_view[gm.selected].titleId) ? (ImTextureID)g_bigCover : 0;
+    if (g_gameSheetClose) { gm.selected = -1; g_gameSheetClose = false; }   // B
+    gm.bigCover = (ImTextureID)g_bigCover; gm.bigTid = g_bigTid;
     gm.bigW = g_bigW; gm.bigH = g_bigH;
+    gm.noCover = true;   // the sheet draws it large on the left
+
+    // What the row and the sheet say about the game: files read once per game, standing still.
+    static const char* kCamPath = "HDD:\\X360RemapStudio\\camera_addresses.txt";
+    static int s_lastDrawn = -1;
+    if (ImGui::GetFrameCount() != s_lastDrawn + 1) { gm.infoTid = 0; gm.keyCount = 0; }   // back on the page: keys may have changed
+    s_lastDrawn = ImGui::GetFrameCount();
+    const int shown = gm.selected >= 0 ? gm.selected : (gm.settled ? gm.focusGame : -1);
+    if (shown >= 0 && shown < gm.gameCount && gm.infoTid != s_view[shown].titleId) {
+        const uint32_t tid = s_view[shown].titleId;
+        gm.infoTid = tid;
+        gm.aimState = CameraFileState(kCamPath, tid);
+        for (size_t k = 0; k < kCamKnownCount && !gm.aimState; k++) {
+            LearnedCamera cam;
+            if (CamParseLine(kCamKnownLines[k], &cam) && cam.titleId == tid) gm.aimState = 3;
+        }
+        gm.macroCount = 0;
+        CollectPads();
+        for (int k = 0; k < s_padCount; k++) {
+            PadMacro m[PAD_MACROS_MAX_CFG];
+            int n = 0;
+            if (ReadPadMacrosForGame(s_padVid[k], s_padPid[k], tid, m, &n)) gm.macroCount += n;
+        }
+    }
+    static uint32_t s_keysTid = 0;
+    static std::vector<UiGridEntry> s_keys;
+    static std::vector<std::string> s_keyLabels, s_keyNames;
+    if (gm.selected >= 0 && (gm.keyCount == 0 || gm.infoTid != s_keysTid)) {
+        s_keysTid = gm.infoTid;
+        BuildGridEntries(s_keys, s_keyLabels, s_keyNames);
+        static const char* const kShown[8] = { "A", "B", "X", "Y", "LT", "RT", "LB", "RB" };
+        gm.keyCount = 0;
+        for (int b = 0; b < 8; b++)
+            for (size_t k = 0; k < s_keys.size(); k++)
+                if (!strcmp(s_keys[k].button, kShown[b])) {
+                    gm.keyButton[gm.keyCount] = s_keys[k].button; gm.keyName[gm.keyCount++] = s_keys[k].key;
+                    break;
+                }
+    }
 
     // Renommage au clavier (meme canal mono-touche que l'ancienne page Profils :
     // input_state.json ne transmet qu'une touche a la fois). Entree = valider,
@@ -3340,41 +3807,18 @@ static void DrawGamesGlossy(int& activeTab, float screenW, float screenH) {
         _snprintf(s_nameBuf, sizeof(s_nameBuf) - 1, "%s", g_games[gm.selected].name.c_str());
         s_nameBuf[sizeof(s_nameBuf) - 1] = 0;
     }
-    if (gm.reqSelect) s_editing = false;
-
-    // --- pochettes a la demande : une par image au plus, cases visibles d'abord
-    int loaded = 0;
-    for (size_t i = 0; i < g_games.size(); i++) if (g_games[i].tex) loaded++;
-    bool didOne = false;
-    for (int i = gm.firstVisible; i <= gm.lastVisible && i < (int)g_games.size() && !didOne; i++) {
-        GameEntry& e = g_games[i];
-        if (e.tried) continue;
-        e.tried = true;
-        e.tex = LoadCover(e.assetPath, 128, 176, e.w, e.h, e.tid);
-        didOne = true;
-    }
-    if (loaded > 60) {                         // memoire : on libere ce qui n'est plus visible
-        for (int i = 0; i < (int)g_games.size(); i++) {
-            if ((i < gm.firstVisible || i > gm.lastVisible) && i != gm.selected && g_games[i].tex) {
-                g_games[i].tex->Release(); g_games[i].tex = nullptr; g_games[i].tried = false;
-            }
-        }
-    }
-    // grande pochette du jeu selectionne
-    if (gm.selected >= 0 && g_bigTid != g_games[gm.selected].tid && !didOne) {
-        if (g_bigCover) { g_bigCover->Release(); g_bigCover = nullptr; }
-        g_bigTid = g_games[gm.selected].tid;
-        g_bigCover = LoadCover(g_games[gm.selected].assetPath, 300, 410, g_bigW, g_bigH, g_games[gm.selected].tid);
-    }
+    if (gm.reqSelect || gm.reqClose) s_editing = false;
+    if (gm.reqClose) { gm.selected = -1; s_commit = false; gm.reqSave = gm.reqDelete = gm.reqDeleteCam = false; }
+    g_gameSheetOpen = gm.selected >= 0;
 
     // --- actions
-    static const char* kCamPath = "HDD:\\X360RemapStudio\\camera_addresses.txt";
     if (gm.reqDeleteCam && gm.selected >= 0) {
         const uint32_t tid = g_games[gm.selected].tid;
         const bool ok = CameraFileRemove(kCamPath, "HDD:\\X360RemapStudio\\camera_addresses.bak", tid);
         AppLog(ok ? "Camera of %08X deleted" : "FAILED to delete the camera of %08X", (unsigned)tid);
         XexUtils::Xam::XNotify(ok ? "Camera supprimee" : "ECHEC suppression de la camera");
         gm.camState = CameraFileState(kCamPath, tid);
+        gm.infoTid = 0;   // read again
     }
     if (gm.reqSelect) gm.camState = gm.selected >= 0 ? CameraFileState(kCamPath, g_games[gm.selected].tid) : 0;
     if (gm.reqSelect && gm.selected >= 0) {
@@ -3891,14 +4335,31 @@ void __cdecl main() {
     // que reimplementer ObCreateSymbolicLink a la main. Si le lien existe deja
     // (peu probable ici mais inoffensif), l'appel echoue avec une collision -
     // pas traite comme une erreur bloquante.
-    bool hddMounted = SUCCEEDED(XexUtils::Fs::MountHdd());
-    // Issue #8 (2026-11-18): MountHdd() is only ObCreateSymbolicLink, which succeeds
-    // even when there is no hard drive, so the USB fallback below never ran. Keep
-    // "hdd:" only if the folder really exists or can be created on it.
-    if (hddMounted && !CreateDirectoryA("HDD:\\X360RemapStudio", nullptr) &&
-        GetLastError() != ERROR_ALREADY_EXISTS) {
-        XexUtils::Fs::UnmountPath("hdd:");
-        hddMounted = false;
+    // Where this Studio runs from (its loader entry). USB stick / internal memory:
+    // "hdd:" = its install folder, see g_studioOffHdd. Else the rules below, unchanged.
+    ReadStudioHomePath();
+    const InstallPlace home = ClassifyInstallPath(g_studioHomePath, true);
+    bool hddMounted = false;
+    if ((home.kind == INSTALL_USB || home.kind == INSTALL_OTHER) &&
+        SUCCEEDED(XexUtils::Fs::MountPath("hdd:", home.base))) {
+        if (CreateDirectoryA("HDD:\\X360RemapStudio", nullptr) || GetLastError() == ERROR_ALREADY_EXISTS) {
+            hddMounted = true;
+            g_studioOffHdd = true;
+            XexUtils::Fs::MountPath("x360rhdd:", "\\Device\\Harddisk0\\Partition1\\");
+        } else {
+            XexUtils::Fs::UnmountPath("hdd:");
+        }
+    }
+    if (!hddMounted) {
+        hddMounted = SUCCEEDED(XexUtils::Fs::MountHdd());
+        // Issue #8 (2026-11-18): MountHdd() is only ObCreateSymbolicLink, which succeeds
+        // even when there is no hard drive, so the USB fallback below never ran. Keep
+        // "hdd:" only if the folder really exists or can be created on it.
+        if (hddMounted && !CreateDirectoryA("HDD:\\X360RemapStudio", nullptr) &&
+            GetLastError() != ERROR_ALREADY_EXISTS) {
+            XexUtils::Fs::UnmountPath("hdd:");
+            hddMounted = false;
+        }
     }
 
     // --- Repli sur un autre support quand il n'y a PAS de disque dur ---
@@ -4290,6 +4751,17 @@ void __cdecl main() {
             }
         }
         UiGlossySetTextures(g_glossySkinTex);
+        int art = 0;
+        for (int i = 0; i < CONSOLE_ART_COUNT; i++) {
+            int w = 0, h = 0;
+            g_consoleArtD3d[i] = 0;
+            if (!LoadTextureFromMemory(pDevice, g_consoleArt[i].data, g_consoleArt[i].size, &g_consoleArtD3d[i], &w, &h)) continue;
+            g_consoleArtTex[i].tex = (ImTextureID)g_consoleArtD3d[i];
+            g_consoleArtTex[i].w = w; g_consoleArtTex[i].h = h; g_consoleArtTex[i].present = true;
+            art++;
+        }
+        UiGlossySetConsoleArt(g_consoleArtTex);
+        AppLog("App: console art - %d/%d textures loaded", art, (int)CONSOLE_ART_COUNT);
         UiGlossySetQuitButton(true);   // 2026-11-30: leave without a keyboard
         AppLog("App: glossy - %d/%d textures loaded, page %s", ok, (int)GA_COUNT,
                (EN_GLOSSY_UI && ok == GA_COUNT) ? "glossy active" : "classic");
@@ -4470,7 +4942,7 @@ void __cdecl main() {
         static DWORD s_exitArmedMs = 0;
         {
             const bool esc  = g_lastSnapshot.valid && g_lastSnapshot.keyCode == 41;   // HID 0x29
-            const bool busy = (g_wizard != nullptr) || (g_manualSession != nullptr) || overlayActive || g_gamesRenaming || g_overlayCapturing;
+            const bool busy = (g_wizard != nullptr) || (g_manualSession != nullptr) || overlayActive || g_gamesRenaming || g_overlayCapturing || g_descTyping;
             if (esc && !s_prevEsc && !busy && !s_prevBusy) {
                 if (s_exitArmedMs != 0 && (GetTickCount() - s_exitArmedMs) < 2500) {
                     AppLog("App: Esc x2 - back to the dashboard");
@@ -4495,16 +4967,32 @@ void __cdecl main() {
             s_prevNav = g_navButtons;
             const bool busy = (g_wizard != nullptr) || (g_manualSession != nullptr) || g_bindAsk || overlayActive || g_gamesRenaming || g_overlayCapturing;
             // The cross quits at once (2026-12-01, HB): clicking it is already the choice.
-            if (UiGlossyTakeReportRequest()) {   // "Send a report" on How it works (2026-12-01, HB)
+            if (UiGlossyTakeReportRequest()) {   // "Send a report" on the Health Check (2026-12-01, 2026-12-06, HB)
                 s_reportLine = "Report sent by the user from the Studio";
                 s_reportManual = true;
-                s_reportState = 1;
-                AppLog("Studio: problem report asked by the user");
+                g_descTyping = false;
+                AppLog("Studio: problem report asked by the user (%s)", PrChoices(UiGlossyReportChoices()).c_str());
+                SendReportNow(UiGlossyReportChoices());
+                s_reportManual = false;
             }
+            if (UiGlossyHealthShown()) UpdateHealth();
+            else if (g_descTyping) { g_descTyping = false; UiGlossySetDescription(s_healthDesc.c_str()); }   // left the page
+            if (UiGlossyTakeDescribeRequest()) {
+                if (g_descTyping) g_descTyping = false;   // clicked the field again
+                else if (UsbKeyboardPlugged()) { g_descTyping = true; AppLog("Studio: Health Check - typing with the USB keyboard"); }
+                else OpenDescriptionKeyboard();
+            }
+            TypeDescription();
+            PollDescriptionKeyboard();
+            if (UiGlossyTakePortMapRequest()) OpenPortWizard();
+            if (GlossyActive()) CheckNewPortToast();
+            UiGlossySetToast(GlossyActive() && ToastShowing());   // blocks clicks under it
             if (UiGlossyTakeQuitRequest()) { AppLog("App: Quit (cross) - back to the dashboard"); g_exitToDashboard = true; running = false; }
             else if (bEdge && g_bindAsk) { g_bindAsk = false; AppLog("Manual binding: cancelled at the question"); }
             else if (bEdge && s_quitAsk) s_quitAsk = false;
+            else if (bEdge && s_pwOpen) { s_pwOpen = false; AppLog("Studio: USB port assistant closed (B)"); }
             else if (bEdge && UiGlossyMenuOpen()) UiGlossyCloseMenus();
+            else if (bEdge && !busy && GlossyActive() && g_activeTab == TAB_PROFILES && g_gameSheetOpen) g_gameSheetClose = true;
             else if (bEdge && !busy && GlossyActive() && g_activeTab == TAB_MAPPING && g_padView < 0 && !ReportPageWanted()) s_quitAsk = true;
         }
 
@@ -4548,6 +5036,8 @@ void __cdecl main() {
                 const int c = DrawUiGlossyConfirm(Tr(STR_QUIT_T), Tr(STR_QUIT_TEXT), Tr(STR_QUIT), Tr(STR_QUIT_STAY), screenW, screenH);
                 if (c == 1) { AppLog("App: Quit - back to the dashboard"); g_exitToDashboard = true; running = false; }
                 if (c != 0) s_quitAsk = false;
+            } else if (GlossyActive() && s_pwOpen) {
+                DrawPortWizard(g_lastSnapshot.valid || g_pluginAliveCheck, screenW, screenH);
             } else if (GlossyActive() && ReportPageWanted()) {
                 DrawReportPage(screenW, screenH);   // problem report (2026-11-30)
             } else if (GlossyActive() && g_activeTab == TAB_SUPPORT) {
@@ -4559,8 +5049,7 @@ void __cdecl main() {
                 sm.kofiUrl     = IsLinkIntact(kKofiUrl, kKofiUrlHash) ? kKofiUrl : nullptr;
                 sm.paypal      = IsLinkIntact(kPayPalEmail, kPayPalEmailHash) ? kPayPalEmail : nullptr;
                 sm.githubUrl   = IsLinkIntact(kGithubUrl, kGithubUrlHash) ? kGithubUrl : nullptr;
-                // Chaine YouTube supprimee (2026-09-25) : lien retire en attendant la nouvelle.
-                sm.youtubeUrl  = nullptr;
+                sm.youtubeUrl  = IsLinkIntact(kYoutubeUrl, kYoutubeUrlHash) ? kYoutubeUrl : nullptr;   // new channel 2026-12-02
                 int tab = (int)g_activeTab;
                 DrawUiGlossySupport(sm, tab, screenW, screenH);
                 g_activeTab = (AppTab)tab;
@@ -4624,6 +5113,13 @@ void __cdecl main() {
             DrawUiGlossyToast(Tr(STR_EXIT_CONFIRM), k < 0.8f ? 1.0f : (1.0f - k) * 5.0f, screenW, screenH);
         }
 
+        // New USB port (2026-12-03, HB): the discreet line offering the port assistant.
+        if (GlossyActive() && ToastShowing()) {
+            const int tc = DrawUiGlossyPortToast(s_toastText, screenW, screenH);
+            if (tc) { s_toastUntil = 0; AppLog("Studio: new-port toast - %s", tc == 1 ? "assistant opened" : "later"); }
+            if (tc == 1) OpenPortWizard();
+        }
+
         // Plugin not running (2026-10-20, idea HB): a news-style band at the
         // bottom says so, with the cause read from launch.ini (plugin_diag.h).
         // "Alive" = the plugin log keeps growing (it writes a heartbeat every
@@ -4641,7 +5137,7 @@ void __cdecl main() {
                 s_lastCheck = now;
                 bool alive = g_lastSnapshot.valid;
                 WIN32_FILE_ATTRIBUTE_DATA fa;
-                if (GetFileAttributesExA("HDD:\\X360RemapStudio\\X360Remap_plugin.log", GetFileExInfoStandard, &fa)) {
+                if (GetFileAttributesExA(PluginFile("X360Remap_plugin.log").c_str(), GetFileExInfoStandard, &fa)) {
                     const bool changed = fa.nFileSizeLow != s_lastSize ||
                         fa.ftLastWriteTime.dwLowDateTime != s_lastWrite.dwLowDateTime ||
                         fa.ftLastWriteTime.dwHighDateTime != s_lastWrite.dwHighDateTime;
@@ -4735,6 +5231,11 @@ void __cdecl main() {
     if (g_texQrKofi)  { g_texQrKofi->Release();  g_texQrKofi  = nullptr; }
     ReleaseUiSkin(g_uiSkin);
     UiGlossySetTextures(0);
+    UiGlossySetConsoleArt(0);
+    for (int i = 0; i < CONSOLE_ART_COUNT; i++) {
+        if (g_consoleArtD3d[i]) { g_consoleArtD3d[i]->Release(); g_consoleArtD3d[i] = 0; }
+        g_consoleArtTex[i] = UiSkinTex();
+    }
     FreeGameCovers();
     for (int i = 0; i < GA_COUNT; i++) {
         if (g_glossyTex[i]) { g_glossyTex[i]->Release(); g_glossyTex[i] = 0; }

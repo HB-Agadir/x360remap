@@ -14,10 +14,13 @@
 #include "../../X360Remap/mapping.h"
 
 #include "platform_win.h"
+#include "shared_lines_win.h"
 
 namespace {
 
-const char* const kCameraFile = "camera_addresses.txt";
+const char* const kCameraFile = "camera_addresses.txt";       // console lines: Send uploads it, the plugin reads it
+const char* const kXeniaFile = "xenia_camera_lines.txt";      // Xenia lines: this PC only (spec 2026-12-16)
+const char* FileOf(SharedPlatform where) { return where == SHARED_XENIA ? kXeniaFile : kCameraFile; }
 const char* const kCameraHeader =
     "# X360Remap - learned cameras for direct aim (one line per game version).\n"
     "# titleId buildStamp imageSize yawAddr pitchAddr signX signY unit name\n"
@@ -40,13 +43,13 @@ std::vector<std::string> SplitLines(const std::string& text) {
     return lines;
 }
 
-std::vector<std::string> ReadCameraFile() {
+std::vector<std::string> ReadCameraFile(SharedPlatform where = SHARED_CONSOLE) {
     std::string text;
-    plat::ReadWholeFile(plat::WorkFile(kCameraFile), text);
+    plat::ReadWholeFile(plat::WorkFile(FileOf(where)), text);
     return SplitLines(text);
 }
 
-bool WriteCameraFile(const std::vector<std::string>& lines) {
+bool WriteCameraFile(const std::vector<std::string>& lines, SharedPlatform where = SHARED_CONSOLE) {
     std::string out;
     bool hasComment = false;
     for (size_t i = 0; i < lines.size(); i++) hasComment = hasComment || (!lines[i].empty() && lines[i][0] == '#');
@@ -56,23 +59,21 @@ bool WriteCameraFile(const std::vector<std::string>& lines) {
         out += lines[i];
         out += "\n";
     }
-    return plat::WriteWholeFile(plat::WorkFile(kCameraFile), out);
-}
-
-// Same rule as the plugin's SaveLearnedCamera: same game AND same build.
-bool SameBuild(const LearnedCamera& a, const LearnedCamera& b) {
-    return a.titleId == b.titleId && a.timeStamp == b.timeStamp && a.imageSize == b.imageSize && a.version == b.version;
+    return plat::WriteWholeFile(plat::WorkFile(FileOf(where)), out);
 }
 
 }  // namespace
 
 void GameCameras(uint32_t titleId, GameCameraInfo& out) {
     out.learned.clear();
+    out.xenia.clear();
     out.builtin.clear();
-    const std::vector<std::string> lines = ReadCameraFile();
-    for (size_t i = 0; i < lines.size(); i++) {
-        LearnedCamera cam;
-        if (CamParseLine(lines[i].c_str(), &cam) && cam.titleId == titleId) out.learned.push_back(lines[i]);
+    for (int w = 0; w < 2; w++) {
+        const std::vector<std::string> lines = ReadCameraFile(w ? SHARED_XENIA : SHARED_CONSOLE);
+        for (size_t i = 0; i < lines.size(); i++) {
+            LearnedCamera cam;
+            if (CamParseLine(lines[i].c_str(), &cam) && cam.titleId == titleId) (w ? out.xenia : out.learned).push_back(lines[i]);
+        }
     }
     for (size_t i = 0; i < kCamKnownCount; i++) {
         LearnedCamera cam;
@@ -80,7 +81,7 @@ void GameCameras(uint32_t titleId, GameCameraInfo& out) {
     }
 }
 
-int ImportCameraLines(const std::string& text, uint32_t onlyTitleId, std::string& err) {
+int ImportCameraLines(const std::string& text, uint32_t onlyTitleId, std::string& err, SharedPlatform where) {
     err.clear();
     const std::vector<std::string> pasted = SplitLines(text);
     std::vector<std::string> good;
@@ -96,16 +97,16 @@ int ImportCameraLines(const std::string& text, uint32_t onlyTitleId, std::string
     }
     if (good.empty()) return 0;
 
-    std::vector<std::string> lines = ReadCameraFile();
+    std::vector<std::string> lines = ReadCameraFile(where);
     for (size_t g = 0; g < good.size(); g++) {
         bool replaced = false;
         for (size_t i = 0; i < lines.size() && !replaced; i++) {
             LearnedCamera old;
-            if (CamParseLine(lines[i].c_str(), &old) && SameBuild(old, cams[g])) { lines[i] = good[g]; replaced = true; }
+            if (CamParseLine(lines[i].c_str(), &old) && CamSameBuild(old, cams[g])) { lines[i] = good[g]; replaced = true; }
         }
         if (!replaced) lines.push_back(good[g]);
     }
-    if (!WriteCameraFile(lines)) { err = "write failed"; return 0; }
+    if (!WriteCameraFile(lines, where)) { err = "write failed"; return 0; }
     ModelRefreshGames();
     return (int)good.size();
 }
@@ -120,23 +121,45 @@ int ImportFoundCameras(uint32_t titleId, std::string& err) {
         LearnedCamera cam;
         if (CamParseLine(lines[i].c_str(), &cam) && cam.titleId == titleId) mine += lines[i] + "\n";
     }
-    return mine.empty() ? 0 : ImportCameraLines(mine, titleId, err);
+    return mine.empty() ? 0 : ImportCameraLines(mine, titleId, err, SHARED_XENIA);   // found in Xenia: the PC file
 }
 
 int RemoveGameCameras(uint32_t titleId) {
-    const std::vector<std::string> lines = ReadCameraFile();
-    std::vector<std::string> keep;
     int removed = 0;
-    for (size_t i = 0; i < lines.size(); i++) {
-        LearnedCamera cam;
-        if (CamParseLine(lines[i].c_str(), &cam) && cam.titleId == titleId) { removed++; continue; }
-        keep.push_back(lines[i]);
+    for (int w = 0; w < 2; w++) {   // both files: console and Xenia lines of this game
+        const SharedPlatform where = w ? SHARED_XENIA : SHARED_CONSOLE;
+        const std::vector<std::string> lines = ReadCameraFile(where);
+        std::vector<std::string> keep;
+        int here = 0;
+        for (size_t i = 0; i < lines.size(); i++) {
+            LearnedCamera cam;
+            if (CamParseLine(lines[i].c_str(), &cam) && cam.titleId == titleId) { here++; continue; }
+            keep.push_back(lines[i]);
+        }
+        if (here > 0) WriteCameraFile(keep, where);
+        removed += here;
     }
-    if (removed > 0) {
-        WriteCameraFile(keep);
-        ModelRefreshGames();
-    }
+    if (removed > 0) ModelRefreshGames();
     return removed;
+}
+
+int MigrateXeniaLines() {
+    std::string log;
+    plat::ReadWholeFile(plat::DataDir() + "camera_finder_log.txt", log);
+    const std::vector<std::string> finds = XeniaFindsFromLog(log);
+    if (finds.empty()) return 0;
+    std::vector<std::string> console = ReadCameraFile(SHARED_CONSOLE), xenia = ReadCameraFile(SHARED_XENIA);
+    const int moved = MigrateXeniaFinds(console, xenia, finds);
+    if (moved > 0) {
+        WriteCameraFile(xenia, SHARED_XENIA);
+        WriteCameraFile(console, SHARED_CONSOLE);
+        plat::Log("camera lines: %d Xenia line(s) moved from camera_addresses.txt to xenia_camera_lines.txt", moved);
+    }
+    return moved;
+}
+
+uint64_t CameraFilesStamp() {
+    return plat::FileStamp(plat::WorkFile(kCameraFile)) + plat::FileStamp(plat::WorkFile(kXeniaFile));
 }
 
 // ----------------------------------------------------------------------------

@@ -32,6 +32,12 @@ int  Segmented(const char* id, float x, float y, float w, float h, const char* c
 bool Toggle(const char* id, float x, float y, bool on);
 bool PillButton(const char* id, float x, float y, float w, float h, const char* label, bool primary);
 bool Slider(const char* id, float x, float y, float w, int* value, int minV, int maxV);
+// Rectangular action button sized to its label (HB 2026-12-09: actions are buttons, not text links).
+// style: 0 tertiary (outline), 1 secondary (filled dark blue), 2 primary (accent). align as Txt.
+// h: height, the label is 15 px Barlow. Returns the width drawn in *outW when given.
+enum { BTN_TERTIARY, BTN_SECONDARY, BTN_PRIMARY };
+bool ActionButton(const char* id, float x, float y, const char* label, int style = BTN_TERTIARY, int align = 0,
+                  bool enabled = true, float h = 30.0f, float* outW = nullptr, float fixedW = 0.0f);   // fixedW > 0: that width
 
 enum Icon { IC_KEYBOARD, IC_PAD, IC_MACRO, IC_GAMES, IC_DISPLAY, IC_CONSOLE, IC_HELP, IC_HEART, IC_RECORD, IC_PLAY, IC_PLUS, IC_TRASH };
 void DrawIcon(Icon icon, float cx, float cy, float size, unsigned rgb);

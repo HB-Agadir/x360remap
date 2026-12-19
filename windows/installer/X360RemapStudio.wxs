@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 64-bit MSI for X360Remap Studio. Built with WiX 5: see build_msi.ps1.
+     The Studio is one exe (static CRT, art and the Xenia pad DLL embedded) and keeps
+     its settings in %LOCALAPPDATA%\X360RemapWindows, so the install folder stays read-only. -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="X360Remap Studio" Manufacturer="HB-Agadir" Version="$(var.Version)"
+           UpgradeCode="8285AA24-97DD-4565-BC79-547BEF6D5F25" Scope="perMachine" Compressed="yes">
+    <SummaryInformation Description="X360Remap Studio $(var.Version) (64-bit)" />
+    <MajorUpgrade DowngradeErrorMessage="A newer version of X360Remap Studio is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="AppIcon.ico" SourceFile="$(var.Icon)" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon.ico" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="X360Remap Studio" />
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="MenuFolder" Name="X360Remap Studio" />
+    </StandardDirectory>
+    <StandardDirectory Id="DesktopFolder" />
+
+    <Feature Id="Main" Title="X360Remap Studio">
+      <ComponentRef Id="MainExe" />
+      <ComponentRef Id="Shortcuts" />
+    </Feature>
+
+    <Component Id="MainExe" Directory="INSTALLFOLDER">
+      <File Id="MainExeFile" Source="$(var.Exe)" KeyPath="yes" />
+    </Component>
+
+    <Component Id="Shortcuts" Directory="MenuFolder">
+      <Shortcut Id="StartMenuApp" Name="X360Remap Studio" Target="[INSTALLFOLDER]X360RemapStudio.exe"
+                WorkingDirectory="INSTALLFOLDER" />
+      <Shortcut Id="DesktopApp" Directory="DesktopFolder" Name="X360Remap Studio"
+                Target="[INSTALLFOLDER]X360RemapStudio.exe" WorkingDirectory="INSTALLFOLDER" />
+      <!-- Same as Windows' "Installed apps": settings in %LOCALAPPDATA%\X360RemapWindows stay. -->
+      <Shortcut Id="Uninstall" Name="Uninstall X360Remap Studio" Target="[System64Folder]msiexec.exe"
+                Arguments="/x [ProductCode]" />
+      <RemoveFolder Id="RemoveMenuFolder" On="uninstall" />
+      <RegistryValue Root="HKCU" Key="Software\X360RemapStudio" Name="installed" Type="integer"
+                     Value="1" KeyPath="yes" />
+    </Component>
+  </Package>
+</Wix>

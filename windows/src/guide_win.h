@@ -1,5 +1,5 @@
 #pragma once
-// "How it works" on Windows (2026-11-18): two paged tutorials, console Studio and
-// Windows app, drawn by DrawUiGlossyGuide (application/ui_glossy.cpp).
+// "How it works" on Windows (2026-12-12): one page, three paths (PC, console, set-up),
+// each step opening the real page; in-game keys at the bottom.
 void DrawGuidePageWin(float w, float h, int& tab);
-void GuideShowStep(int guide, int step);   // --guide=G,S for screenshots
+void GuideShowStep(int guide, int step);   // --guide=G,S: kept for old scripts, does nothing

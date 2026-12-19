@@ -66,10 +66,10 @@ bool PadInstallBytes(const std::string& xeniaDir, const std::string& ours, std::
     return true;
 }
 
-bool PadOurBytes(std::string& out) {
+bool ResourceBytes(const wchar_t* name, std::string& out) {
     out.clear();
     HMODULE self = GetModuleHandleW(nullptr);
-    HRSRC r = FindResourceW(self, L"X360REMAP_PAD", MAKEINTRESOURCEW(10) /* RT_RCDATA */);
+    HRSRC r = FindResourceW(self, name, MAKEINTRESOURCEW(10) /* RT_RCDATA */);
     HGLOBAL g = r ? LoadResource(self, r) : nullptr;
     const void* p = g ? LockResource(g) : nullptr;
     const DWORD n = r ? SizeofResource(self, r) : 0;
@@ -77,6 +77,8 @@ bool PadOurBytes(std::string& out) {
     out.assign((const char*)p, n);
     return true;
 }
+
+bool PadOurBytes(std::string& out) { return ResourceBytes(L"X360REMAP_PAD", out); }
 
 PadState PadStateIn(const std::string& xeniaDir) {
     std::string ours, existing;

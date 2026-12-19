@@ -25,11 +25,13 @@
 #include "key_capture_win.h"
 #include "live_watch.h"
 #include "model_win.h"
+#include "pc_overlay_win.h"
 #include "guide_win.h"
 #include "platform_win.h"
 #include "sync.h"
 #include "ui_win.h"
 #include "camfinder_win.h"
+#include "shared_lines_job_win.h"
 #include "xenia_play_win.h"
 #include "studio_flow_win.h"
 
@@ -38,7 +40,7 @@ extern LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam
 namespace {
 
 // Console resolution: every position in the shared pages is in these units.
-const float kDesignW = 1280.0f, kDesignH = 720.0f, kDesignBar = 36.0f;
+const float kDesignW = 1280.0f, kDesignH = 720.0f, kDesignBar = 0.0f;   // bottom bar removed 2026-12-09
 const float kClientAspect = (kDesignH + kDesignBar) / kDesignW;   // height / width
 const int   kMinClientW = 960;
 
@@ -159,6 +161,25 @@ void DestroyDevice() {
 // The shared pages draw text at "design size x scale" from fonts baked at a
 // fixed size. Re-baking the same fonts at the scaled size keeps the text sharp
 // in a large window, without touching the shared code.
+// Windows dialogs share the look of the Games folders panel (HB 2026-12-12, point 10):
+// dark glass on a nearly black page, rounded, real buttons instead of flat text.
+// Windows only: the console keeps the shared theme as it is.
+void ApplyDialogStyle() {
+    ImGuiStyle& st = ImGui::GetStyle();
+    ImVec4* c = st.Colors;
+    auto rgb = [](unsigned v, float a) { return ImVec4(((v >> 16) & 255) / 255.0f, ((v >> 8) & 255) / 255.0f, (v & 255) / 255.0f, a); };
+    c[ImGuiCol_PopupBg]          = rgb(0x0E1622, 0.96f);
+    c[ImGuiCol_ModalWindowDimBg] = rgb(0x05080C, 0.82f);
+    c[ImGuiCol_Border]           = rgb(0x3A4C64, 0.90f);
+    c[ImGuiCol_Button]           = rgb(0x1C2838, 1.0f);
+    c[ImGuiCol_ButtonHovered]    = rgb(0x2A3C54, 1.0f);
+    c[ImGuiCol_ButtonActive]     = rgb(0x36506E, 1.0f);
+    st.PopupRounding   = 14.0f;
+    st.PopupBorderSize = 1.0f;
+    st.FrameRounding   = 8.0f;
+    st.FrameBorderSize = 1.0f;
+}
+
 void ApplyScale(float scale) {
     ImGuiIO& io = ImGui::GetIO();
     for (int i = 0; i < io.Fonts->ConfigData.Size && i < (int)g_fontBaseSizes.size(); i++)
@@ -169,6 +190,7 @@ void ApplyScale(float scale) {
 
     ImGui::GetStyle() = ImGuiStyle();
     ApplyX360RemapTheme();
+    ApplyDialogStyle();
     ImGui::GetStyle().ScaleAllSizes(scale);
     g_builtScale = scale;
 }
@@ -232,10 +254,14 @@ void Frame() {
                  ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse |
                  ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoSavedSettings);
     ImGui::PopStyleVar(3);
+    // The pages' living background (glow, beams, bubbles) is drawn straight into this list:
+    // let it run to the window edges instead of stopping in a hard line at the 16:9 border.
+    // ImGui widgets still clip to the window itself.
+    ImGui::GetWindowDrawList()->PushClipRect(ImVec2(-l.offX, -l.offY), ImVec2(l.canvasW + l.offX, l.canvasH + l.gapBelow), false);
     ModelDrawPages(l.canvasW, l.canvasH);
+    ImGui::GetWindowDrawList()->PopClipRect();
+    UiWinDraw(l.canvasW, l.canvasH + l.gapBelow, g_hwnd);   // header actions and dialogs, in the pages' window
     ImGui::End();
-
-    UiWinDraw(l.canvasW, l.canvasH + l.gapBelow, g_hwnd);
 
     // Around the 16:9 pages (window not exactly 16:9, maximised, full screen):
     // the page background continues to the edges of the window and the status
@@ -249,12 +275,19 @@ void Frame() {
         s_surround->PushClipRect(ImVec2(x0, y0), ImVec2(x1, y1));
         s_surround->PushTextureID(io.Fonts->TexID);
         if (ImTextureID bg = (ImTextureID)ModelBackgroundTexture()) {
-            const float e = 0.002f;   // edge of the picture, stretched outwards
-            if (l.offY > 0.0f) s_surround->AddImage(bg, ImVec2(x0, y0), ImVec2(x1, 0.0f), ImVec2(0, 0), ImVec2(1, e));
-            if (l.gapBelow > 0.0f) s_surround->AddImage(bg, ImVec2(x0, l.canvasH), ImVec2(x1, barTop), ImVec2(0, 1 - e), ImVec2(1, 1));
+            // The picture continues mirrored past each edge (a stretched edge column showed
+            // as a streaked band on wide screens), then fades darker towards the window border.
+            const float u = l.offX / l.canvasW < 1.0f ? l.offX / l.canvasW : 1.0f;
+            const float vTop = l.offY / l.canvasH < 1.0f ? l.offY / l.canvasH : 1.0f;
+            const float vLow = l.gapBelow / l.canvasH < 1.0f ? l.gapBelow / l.canvasH : 1.0f;
+            const ImU32 clear = IM_COL32(9, 14, 22, 0), dark = IM_COL32(9, 14, 22, 150);
+            if (l.offY > 0.0f) s_surround->AddImage(bg, ImVec2(x0, y0), ImVec2(x1, 0.0f), ImVec2(0, vTop), ImVec2(1, 0));
+            if (l.gapBelow > 0.0f) s_surround->AddImage(bg, ImVec2(x0, l.canvasH), ImVec2(x1, barTop), ImVec2(0, 1), ImVec2(1, 1 - vLow));
             if (l.offX > 0.0f) {
-                s_surround->AddImage(bg, ImVec2(x0, 0.0f), ImVec2(0.0f, l.canvasH), ImVec2(0, 0), ImVec2(e, 1));
-                s_surround->AddImage(bg, ImVec2(l.canvasW, 0.0f), ImVec2(x1, l.canvasH), ImVec2(1 - e, 0), ImVec2(1, 1));
+                s_surround->AddImage(bg, ImVec2(x0, 0.0f), ImVec2(0.0f, l.canvasH), ImVec2(u, 0), ImVec2(0, 1));
+                s_surround->AddImage(bg, ImVec2(l.canvasW, 0.0f), ImVec2(x1, l.canvasH), ImVec2(1, 0), ImVec2(1 - u, 1));
+                s_surround->AddRectFilledMultiColor(ImVec2(x0, y0), ImVec2(0.0f, barTop), dark, clear, clear, dark);
+                s_surround->AddRectFilledMultiColor(ImVec2(l.canvasW, y0), ImVec2(x1, barTop), clear, dark, dark, clear);
             }
         }
         s_surround->AddRectFilled(ImVec2(x0, barTop), ImVec2(x1, y1), IM_COL32(9, 14, 22, 255));
@@ -381,6 +414,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 }  // namespace
 
 int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int showCmd) {
+    // A Studio killed while aiming (Task Manager) leaves the blank arrow in place: reload Windows' own.
+    SystemParametersInfoW(SPI_SETCURSORS, 0, NULL, 0);
     // --data-dir=<folder>: keep settings and working copy there (tests, or
     // several consoles side by side).
     // The other options exist for screenshots and checks without a mouse:
@@ -472,6 +507,7 @@ int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int showCmd) {
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr;   // nothing to remember: the layout is fixed
     ApplyX360RemapTheme();
+    ApplyDialogStyle();
     LoadX360RemapFont(24.0f);   // same call as the console Studio
     for (int i = 0; i < io.Fonts->ConfigData.Size; i++) g_fontBaseSizes.push_back(io.Fonts->ConfigData[i].SizePixels);
     plat::Log("%s", GetFontAtlasReport());
@@ -486,6 +522,7 @@ int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int showCmd) {
     SetLanguage((Lang)plat::Settings().language);
     ModelInit(g_device);
     consync::Start();
+    SharedLinesSetOffline(optNoConnect || !g_shotPath.empty());   // test runs never talk to the shared store
     if (plat::Settings().autoConnect && plat::Settings().consoleIp[0] && !optNoConnect) consync::Pull();
     if (plat::Settings().checkUpdates && !optNoConnect) consync::CheckForUpdate();   // off unless the user turned it on
     if (optTab >= 0) ModelSetTab(optTab);
@@ -497,6 +534,7 @@ int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int showCmd) {
     if (!g_shotPath.empty()) { ModelSkipSplash(); showCmd = SW_SHOWNOACTIVATE; }
 
     g_ready = true;
+    PcOverlayStart();   // the In-game display over Xenia; draws only over a Xenia window in front
     ShowWindow(g_hwnd, showCmd);
     UpdateWindow(g_hwnd);
 
@@ -515,6 +553,7 @@ int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int showCmd) {
     g_ready = false;
     CamFinderShutdown();
     XeniaPlayShutdown();   // direct aim in Xenia: pointer back, loop ended
+    SharedLinesShutdown();
     consync::Stop();
     plat::SaveSettings();
     ModelShutdown();
@@ -524,5 +563,5 @@ int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int showCmd) {
     DestroyDevice();
     DestroyWindow(g_hwnd);
     UnregisterClassW(wc.lpszClassName, instance);
-    return 0;
+    _exit(0);   // all is saved: a game scan or cover download still running must not see its data destroyed (crash)
 }

@@ -11,9 +11,12 @@
 // Tailles de police : en pixels ImGui (hauteur ascendante + descendante), soit
 // 1,2 x la taille des maquettes (voir theme.h, g_fontG*).
 #include "ui_glossy.h"
+#include "third_party/imgui/imgui_internal.h"   // SetFocusID: the pad lands on the games row
+#include "console_art.h"
 #include "glossy_layout.h"
 #include "theme.h"
 #include "i18n.h"
+#include "problem_report.h"   // PR_* choices of the Health Check
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -26,6 +29,7 @@ static void BadgeScaled(int cell, float cx, float cy, float sc, int alpha);   //
 namespace {
 
 const UiSkinTex* s_tex = 0;
+const UiSkinTex* s_consoleArt = 0;   // console_art.h, see UiGlossySetConsoleArt
 float            s_k   = 1.0f;
 ImDrawList*      s_dl  = 0;
 double           s_btnDirtyAt = -1.0;   // boutons souris modifies, pas encore enregistres
@@ -156,9 +160,18 @@ struct Hit {
 
 // Bouton invisible ImGui sur un rectangle de la maquette. "hot" = survole a la
 // souris, OU selectionne a la manette quand la navigation est visible.
+// New-port toast (DrawUiGlossyToast): the page under it gets no click there.
+bool        s_toastOn = false;
+const float kToastX = 300.0f, kToastY = 94.0f, kToastW = 936.0f, kToastH = 46.0f;
+bool ToastCovers(const char* id) {
+    if (!s_toastOn || !strncmp(id, "##toast", 7)) return false;
+    const ImVec2 m = ImGui::GetIO().MousePos;
+    return m.x >= kToastX * s_k && m.x < (kToastX + kToastW) * s_k && m.y >= kToastY * s_k && m.y < (kToastY + kToastH) * s_k;
+}
+
 Hit HitRect(const char* id, float x, float y, float w, float h) {
     Hit r;
-    if (s_blockHits) {
+    if (s_blockHits || ToastCovers(id)) {
         r.pressed = r.hot = r.active = r.rclick = r.deactivated = false;
         return r;
     }
@@ -266,6 +279,12 @@ const int kGridBadge[21] = {
 } // namespace
 
 void UiGlossySetTextures(const UiSkinTex* tex) { s_tex = tex; }
+bool UiGlossyTexture(int id, ImTextureID* tex, int* texW, int* texH, int* pad) {
+    if (!Has(id)) return false;
+    *tex = s_tex[id].tex; *texW = s_tex[id].w; *texH = s_tex[id].h; *pad = g_glossyAssets[id].pad;
+    return true;
+}
+void UiGlossySetConsoleArt(const UiSkinTex* tex) { s_consoleArt = tex; }
 
 void UiGlossyOpenDeviceMenu(int which) { s_menu = which; }
 bool UiGlossyMenuOpen() { return s_menu >= 0; }
@@ -293,6 +312,12 @@ void UiGlossySetExternalTabs(bool on) { s_externalTabs = on; }
 // Windows Studio: a sixth tab after the five shared ones (Direct aim, stage 2); the console keeps five.
 static const char* s_extraTab = nullptr;
 void UiGlossySetExtraTab(const char* label) { s_extraTab = label; }
+// Windows Studio: the second tab is the Games page (game profiles and direct aim merged).
+static const char* s_gamesTabLabel = 0;
+void UiGlossySetGamesTabLabel(const char* label) { s_gamesTabLabel = label; }
+// Windows Studio: the first tab is "Remap" (keyboard, mouse and controllers, HB 2026-12-11).
+static const char* s_firstTabLabel = 0;
+void UiGlossySetFirstTabLabel(const char* label) { s_firstTabLabel = label; }
 
 // En-tete commun a toutes les pages a onglets : fond, logo, onglets, LB/RB.
 // Xbox 360 style living background (HB, 2026-12-01: "zewe9 bash tbi3", the first try with
@@ -391,7 +416,7 @@ static void HeaderAndTabs(int& activeTab, bool busy) {
                 Img(GA_TAB_UNDERLINE, x, GL_OngletSoulign.y);
             }
             TextFit(on ? g_fontGBodyM : g_fontGLarge, 25.0f, x + tw * 0.5f, GL_TxtOnglet0.y,
-                    Rgb(on ? kGold : (h.hot ? 0xFFFFFF : 0xD5DEE8)), i < 5 ? Tr(tabIds[i]) : s_extraTab, tw - 14.0f);
+                    Rgb(on ? kGold : (h.hot ? 0xFFFFFF : 0xD5DEE8)), i == 0 && s_firstTabLabel ? s_firstTabLabel : i == 1 && s_gamesTabLabel ? s_gamesTabLabel : i < 5 ? Tr(tabIds[i]) : s_extraTab, tw - 14.0f);
             if (h.pressed) activeTab = i;
         }
     }
@@ -484,7 +509,7 @@ void DrawUiGlossyMapping(UiMappingModel& m, int& activeTab, float screenW, float
             sprintf(buf, "##gl_lang%d", i);
             Hit h = HitRect(buf, f.x - 4.0f, f.y - 4.0f, f.w + 8.0f, f.h + 8.0f);
             const bool on = (m.langIndex == langOf[i]);
-            if (on || h.hot) Img(GA_FLAG_RING, f.x - 3.0f, f.y - 3.0f, on ? 255 : 150);
+            if (on || h.hot) Img(GA_FLAG_RING, f.x, f.y, on ? 255 : 150);   // the ring asset carries its own glow margin
             ImgAt(flagId[i], f, (on || h.hot) ? 255 : 170);
             if (h.pressed) m.langIndex = langOf[i];
         }
@@ -780,15 +805,18 @@ void DrawUiGlossyMapping(UiMappingModel& m, int& activeTab, float screenW, float
         const char* lblSave = Tr(STR_GLOSSY_DEF_SAVE);
         const char* lblRest = confirming ? Tr(STR_GLOSSY_CONFIRM) : Tr(STR_GLOSSY_DEF_RESTORE);
         const float right = GL_BarreInfo.x + GL_BarreInfo.w, cy = GL_TxtAideA.y;
-        const float ws = TextW(g_fontGSmall, 20.0f, lblSave), wr = TextW(g_fontGSmall, 20.0f, lblRest);
-        const float xs = right - ws, xr = xs - 26.0f - wr;
-        Hit hs = HitRect("##gl_defsave", xs - 4.0f, cy - 12.0f, ws + 8.0f, 24.0f);
-        Hit hr = HitRect("##gl_defrest", xr - 4.0f, cy - 12.0f, wr + 8.0f, 24.0f);
-        Text(g_fontGSmall, 20.0f, xr, cy, Rgb(confirming ? kGold : (hr.hot ? 0xFFFFFF : kTxt2)), lblRest);
-        Text(g_fontGSmall, 20.0f, xs - 13.0f, cy, Rgb(kTxt3), "\xC2\xB7", AL_M);
-        Text(g_fontGSmall, 20.0f, xs, cy, Rgb(hs.hot ? 0xFFFFFF : kTxt2), lblSave);
-        s_dl->AddLine(P(xr, cy + 11.0f), P(xr + wr, cy + 11.0f), Rgb(confirming ? kGold : kTxt3, hr.hot || confirming ? 220 : 90), 1.0f);
-        s_dl->AddLine(P(xs, cy + 11.0f), P(xs + ws, cy + 11.0f), Rgb(kTxt3, hs.hot ? 220 : 90), 1.0f);
+        // Two small outlined buttons (HB 2026-12-09: actions are buttons, not text links).
+        const float ws = TextW(g_fontGSmall, 20.0f, lblSave) + 24.0f, wr = TextW(g_fontGSmall, 20.0f, lblRest) + 24.0f;
+        const float xs = right - ws, xr = xs - 10.0f - wr, by = cy - 14.0f, bh = 28.0f;
+        Hit hs = HitRect("##gl_defsave", xs, by, ws, bh);
+        Hit hr = HitRect("##gl_defrest", xr, by, wr, bh);
+        const unsigned lr = confirming || hr.hot ? kGold : 0x2F4A70, ls = hs.hot ? kGold : 0x2F4A70;
+        s_dl->AddRectFilled(P(xr, by), P(xr + wr, by + bh), Rgb(hr.hot ? 0x1A2B47 : 0x0C1628, 235), 5.0f * s_k);
+        s_dl->AddRect(P(xr, by), P(xr + wr, by + bh), Rgb(lr), 5.0f * s_k, ImDrawCornerFlags_All, 1.0f);
+        s_dl->AddRectFilled(P(xs, by), P(xs + ws, by + bh), Rgb(hs.hot ? 0x1A2B47 : 0x0C1628, 235), 5.0f * s_k);
+        s_dl->AddRect(P(xs, by), P(xs + ws, by + bh), Rgb(ls), 5.0f * s_k, ImDrawCornerFlags_All, 1.0f);
+        Text(g_fontGSmall, 20.0f, xr + wr * 0.5f, cy, Rgb(confirming ? kGold : (hr.hot ? 0xFFFFFF : kTxt2)), lblRest, AL_M);
+        Text(g_fontGSmall, 20.0f, xs + ws * 0.5f, cy, Rgb(hs.hot ? 0xFFFFFF : kTxt2), lblSave, AL_M);
         if (hr.hot && !confirming) ImGui::SetTooltip("%s", Tr(m.hasSavedDefault ? STR_GLOSSY_DEF_RESTORE_TIP : STR_GLOSSY_DEF_FACTORY_TIP));
         if (hs.hot) ImGui::SetTooltip("%s", Tr(STR_GLOSSY_DEF_SAVE_TIP));
         if (hr.pressed && !busy) {
@@ -1023,10 +1051,6 @@ void DrawUiGlossyCalib(GlossyCalibModel& cm, float screenW, float screenH) {
 // ============================================================================
 namespace {
 
-const float kGridX = 44.0f, kGridY = 156.0f, kColW = 150.0f, kRowH = 236.0f;
-const float kCovW = 132.0f, kCovH = 180.0f;
-const int   kCols = 5, kRows = 2;
-
 // Vignette generee quand la pochette manque : degrade tire du Title ID + initiales.
 void CoverPlaceholder(float x, float y, float w, float h, unsigned tid, const char* name) {
     const unsigned h1 = tid * 2654435761u;
@@ -1120,6 +1144,152 @@ bool SliderRowW(const char* id, const char* tag, float x, float y, float tw, flo
     return h.deactivated;
 }
 
+// --- games row (1.4.3): the Windows Studio's carousel, same perspective ---------------
+const float kTileW = 232.0f, kTileH = 320.0f, kRowCx = 640.0f, kRowCy = 328.0f, kPersp = 1400.0f;
+
+struct TilePose {
+    float cx, s, rot, alpha, bright;
+    ImVec2 Corner(float lx, float ly) const {
+        const float r = rot * 3.14159265f / 180.0f;
+        const float X = cx - kRowCx + s * lx * cosf(r), Z = -lx * sinf(r), k = kPersp / (kPersp - Z);
+        return ImVec2(kRowCx + X * k, kRowCy + s * ly * k);
+    }
+};
+
+TilePose PoseAt(float d) {   // d = tiles from the centre
+    const float a = fabsf(d), sg = d < 0.0f ? -1.0f : 1.0f;
+    TilePose p;
+    p.cx = kRowCx + sg * (a < 1.0f ? 215.0f * a : 215.0f + (a - 1.0f) * 135.0f);
+    p.s = a < 1.0f ? 1.05f - 0.23f * a : 0.82f - (a - 1.0f) * 0.08f;
+    if (p.s < 0.60f) p.s = 0.60f;
+    p.rot = -sg * 28.0f * (a < 1.0f ? a : 1.0f);
+    p.alpha = 1.0f - a * 0.12f;
+    if (a > 4.0f) p.alpha = a < 5.0f ? p.alpha * (5.0f - a) : 0.0f;
+    p.bright = a < 1.0f ? 1.0f - 0.32f * a : 0.75f - a * 0.07f;
+    return p;
+}
+
+void Quad(ImTextureID tex, const ImVec2* q, float v0, float v1, ImU32 top, ImU32 bottom) {
+    const ImVec2 w = ImGui::GetFontTexUvWhitePixel();
+    const ImVec2 uv[4] = { tex ? ImVec2(0, v0) : w, tex ? ImVec2(1, v0) : w, tex ? ImVec2(1, v1) : w, tex ? ImVec2(0, v1) : w };
+    if (tex) s_dl->PushTextureID(tex);
+    s_dl->PrimReserve(6, 4);
+    const ImDrawIdx b = (ImDrawIdx)s_dl->_VtxCurrentIdx;
+    const int order[6] = { 0, 1, 2, 0, 2, 3 };
+    for (int i = 0; i < 6; i++) s_dl->PrimWriteIdx((ImDrawIdx)(b + order[i]));
+    for (int i = 0; i < 4; i++) s_dl->PrimWriteVtx(P(q[i].x, q[i].y), uv[i], i < 2 ? top : bottom);
+    if (tex) s_dl->PopTextureID();
+}
+
+void DrawGameTile(const GlossyGame& g, ImTextureID tex, const TilePose& p, float focus) {
+    const float w = kTileW * 0.5f, h = kTileH * 0.5f;
+    const ImVec2 q[4] = { p.Corner(-w, -h), p.Corner(w, -h), p.Corner(w, h), p.Corner(-w, h) };
+    const int a = (int)(p.alpha * 255.0f), c = (int)(p.bright * 255.0f);
+    const ImU32 tint = IM_COL32(c, c, c, a);
+    if (focus > 0.01f)
+        for (int k = 5; k >= 1; k--)
+            s_dl->AddRectFilled(P(q[0].x - k * 4.0f, q[0].y - k * 4.0f), P(q[2].x + k * 4.0f, q[2].y + k * 4.0f),
+                                Rgb(0x8CD41A, (int)(focus * 18.0f)), (5.0f + k * 4.0f) * s_k);
+    // reflection: the bottom of the cover, flipped, fading out
+    const float gap = 6.0f, rh = kTileH * 0.24f;
+    const ImVec2 r[4] = { p.Corner(-w, h + gap), p.Corner(w, h + gap), p.Corner(w, h + gap + rh), p.Corner(-w, h + gap + rh) };
+    if (tex) Quad(tex, r, 1.0f, 0.76f, IM_COL32(c, c, c, (int)(a * 0.18f)), IM_COL32(c, c, c, 0));
+    // opaque base: the side tiles overlap, the one behind must not show through
+    const int ba = a * 3 > 255 ? 255 : a * 3;
+    if (tex) {
+        Quad(0, q, 0, 0, Rgb(0x0A1220, ba), Rgb(0x0A1220, ba));
+        Quad(tex, q, 0.0f, 1.0f, tint, tint);
+    } else {
+        Quad(0, q, 0, 0, Rgb(0x24405F, ba), Rgb(0x0C1522, ba));
+        const float k = (q[3].y - q[0].y) / kTileH;
+        TextWrap(g_fontGBodyM, 30.0f * k, q[0].x + 18.0f * k, q[0].y + 24.0f * k, q[1].x - q[0].x - 36.0f * k,
+                 Rgb(0xF2F5F8, (int)(a * p.bright)), g.name);
+    }
+    const bool ring = focus > 0.3f;
+    s_dl->AddQuad(P(q[0].x, q[0].y), P(q[1].x, q[1].y), P(q[2].x, q[2].y), P(q[3].x, q[3].y),
+                  ring ? Rgb(0x8CD41A, (int)(255.0f * focus)) : IM_COL32(255, 255, 255, a / 8), ring ? 2.5f * s_k : 1.0f);
+    if (g.hasProfile) {
+        s_dl->AddCircleFilled(P(q[1].x - 16.0f, q[1].y + 18.0f), 9.0f * s_k, Rgb(0x10161F, a));
+        s_dl->AddCircleFilled(P(q[1].x - 16.0f, q[1].y + 18.0f), 6.0f * s_k, Rgb(kGold, a));
+    }
+}
+
+// The pad acts on the last item at once: no first press lost on showing the highlight.
+void FocusLastItem() {
+    ImGui::SetFocusID(ImGui::GetItemID(), ImGui::GetCurrentWindow());
+    GImGui->NavDisableHighlight = false;
+    GImGui->NavInitRequest = false; GImGui->NavInitResultId = 0;   // else the first tab takes it back
+}
+
+// D-pad / left stick held: one step, then repeats.
+bool NavStep(int input) {
+    const ImGuiIO& io = ImGui::GetIO();
+    const float t = io.NavInputsDownDuration[input], wait = 0.35f, every = 0.12f;
+    if (t < 0.0f) return false;
+    if (t == 0.0f) return true;
+    return t > wait && (int)((t - wait) / every) != (int)((t - io.DeltaTime - wait) / every);
+}
+
+StrId AimText(int aim) {
+    return aim == 1 ? STR_GAMES_AIM_H : aim == 2 ? STR_GAMES_AIM_LEARNED : aim == 3 ? STR_GAMES_AIM_BUILTIN : STR_GAMES_AIM_NONE;
+}
+
+float Chip(float x, float y, const char* label, unsigned col, bool draw) {   // returns its width
+    const float w = TextW(g_fontGBodyM, 20.0f, label) + 26.0f;
+    if (draw) {
+        s_dl->AddRectFilled(P(x, y), P(x + w, y + 30.0f), Rgb(col, 30), 4.0f * s_k);
+        s_dl->AddRect(P(x, y), P(x + w, y + 30.0f), Rgb(col, 170), 4.0f * s_k, ImDrawCornerFlags_All, 1.2f);
+        Text(g_fontGBodyM, 20.0f, x + w * 0.5f, y + 15.0f, Rgb(col), label, AL_M);
+    }
+    return w;
+}
+
+void Card(float x, float y, float w, float h);   // below
+
+// The open game: its cover on the left, what is set for it in the middle (its settings
+// panel is drawn on the right by the page).
+void DrawGameSheet(GlossyGamesModel& gm, int& activeTab) {
+    const GlossyGame& g = gm.games[gm.selected];
+    char buf[96];
+    const bool big = gm.bigCover && gm.bigTid == g.titleId;
+    const float x = 44.0f, y = 150.0f, w = 300.0f, h = 410.0f;
+    const ImTextureID tex = big ? gm.bigCover : g.cover;
+    CoverImage(tex, big ? gm.bigW : g.coverW, big ? gm.bigH : g.coverH, x, y, w, h, g.titleId, g.name);
+    s_dl->AddRect(P(x, y), P(x + w, y + h), Rgb(0x4C6079), 2.0f * s_k, ImDrawCornerFlags_All, 1.0f);
+    if (tex) {
+        const ImVec2 r[4] = { ImVec2(x, y + h + 5.0f), ImVec2(x + w, y + h + 5.0f), ImVec2(x + w, y + h + 82.0f), ImVec2(x, y + h + 82.0f) };
+        Quad(tex, r, 1.0f, 0.81f, IM_COL32(255, 255, 255, 45), IM_COL32(255, 255, 255, 0));
+    }
+    const bool info = gm.infoTid == g.titleId;
+    const float cx = 362.0f, cy = 150.0f, cw = 436.0f, ch = 492.0f, tx = cx + 24.0f, tw = cw - 48.0f;
+    Card(cx, cy, cw, ch);
+    float ty = cy + 28.0f;
+    Text(g_fontGTitle, 26.0f, tx, ty, Rgb(kGold), Tr(STR_GAMES_AIM));
+    ty += 24.0f;
+    const int aim = info ? gm.aimState : 0;
+    Img(aim ? GA_DOT_ON : GA_DOT_OFF, tx, ty + 4.0f);
+    TextWrap(g_fontGBody, 22.0f, tx + 22.0f, ty, tw - 22.0f, Rgb(aim ? 0x9BE36A : kTxt2), Tr(AimText(aim)));
+    ty += 66.0f;
+    s_dl->AddLine(P(tx, ty), P(tx + tw, ty), Rgb(0x2C3B4F), 1.0f);
+    ty += 28.0f;
+    Text(g_fontGTitle, 26.0f, tx, ty, Rgb(kGold), Tr(STR_GAMES_KEYS));
+    ty += 22.0f;
+    for (int i = 0; i < gm.keyCount; i++) {   // two columns: button, key
+        const float kx = tx + (i % 2) * (tw * 0.5f + 4.0f), ky = ty + (i / 2) * 38.0f, kw = tw * 0.5f - 4.0f;
+        s_dl->AddRectFilled(P(kx, ky), P(kx + kw, ky + 32.0f), Rgb(0x1C2838), 5.0f * s_k);
+        Text(g_fontGBodyM, 20.0f, kx + 12.0f, ky + 16.0f, Rgb(kTxt3), gm.keyButton[i], AL_L, 66.0f);
+        Text(g_fontGBodyM, 20.0f, kx + kw - 12.0f, ky + 16.0f, Rgb(0xF2F5F8), gm.keyName[i], AL_R, kw - 90.0f);
+    }
+    ty += ((gm.keyCount + 1) / 2) * 38.0f + 12.0f;
+    s_dl->AddLine(P(tx, ty), P(tx + tw, ty), Rgb(0x2C3B4F), 1.0f);
+    ty += 28.0f;
+    Text(g_fontGTitle, 26.0f, tx, ty, Rgb(kGold), Tr(STR_GAMES_MACROS));
+    if (info && gm.macroCount > 0) sprintf(buf, Tr(STR_GAMES_MACROS_FMT), gm.macroCount);
+    else sprintf(buf, "%s", Tr(STR_GAMES_MACROS_NONE));
+    TextWrap(g_fontGBody, 22.0f, tx, ty + 22.0f, tw, Rgb(info && gm.macroCount > 0 ? kTxt : kTxt2), buf);
+    if (PgButton("##gm_keys", cx + (cw - 234.0f) * 0.5f, cy + ch - 56.0f, false, Tr(STR_GAMES_EDIT_KEYS))) activeTab = 0;
+}
+
 } // namespace
 
 void DrawUiGlossyGames(GlossyGamesModel& gm, int& activeTab, float screenW, float screenH) {
@@ -1129,9 +1299,11 @@ void DrawUiGlossyGames(GlossyGamesModel& gm, int& activeTab, float screenW, floa
     s_blockHits = false;
     ImGuiIO& io = ImGui::GetIO();
     char buf[256];
-    gm.reqSave = gm.reqDelete = gm.reqSelect = gm.reqEditName = gm.reqSaveExplicit = gm.reqDeleteAll = gm.reqDeleteCam = false;
+    gm.reqSave = gm.reqDelete = gm.reqSelect = gm.reqEditName = gm.reqSaveExplicit = gm.reqDeleteAll = gm.reqDeleteCam = gm.reqClose = false;
 
-    HeaderAndTabs(activeTab, false);
+    if (!gm.noHeader) HeaderAndTabs(activeTab, false);
+    gm.firstVisible = gm.gameCount; gm.lastVisible = -1;
+    if (!gm.panelOnly) {   // Windows Games page: its carousel replaces the bar and the grid
 
     // --- liste filtree -------------------------------------------------------
     static std::vector<int> s_list;
@@ -1139,8 +1311,16 @@ void DrawUiGlossyGames(GlossyGamesModel& gm, int& activeTab, float screenW, floa
     for (int i = 0; i < gm.gameCount; i++)
         if (gm.filter == 0 || gm.games[i].hasProfile) s_list.push_back(i);
     const int n = (int)s_list.size();
-    const int rowsTotal = (n + kCols - 1) / kCols;
-    const int maxRow = rowsTotal > kRows ? rowsTotal - kRows : 0;
+    static int s_focus = 0, s_lastFrame = -2, s_wasOpen = -1;
+    static float s_pos = 0.0f;
+    static double s_stillSince = 0.0;
+    const bool wrap = n >= 8;   // enough games: an endless row
+    const bool open = gm.selected >= 0 && gm.selected < gm.gameCount;
+    bool takeFocus = ImGui::GetFrameCount() != s_lastFrame + 1 || s_wasOpen != (open ? 1 : 0);   // page or view just shown
+    s_lastFrame = ImGui::GetFrameCount();
+    s_wasOpen = open ? 1 : 0;
+    if (s_focus >= n) { s_focus = n ? n - 1 : 0; s_pos = (float)s_focus; }
+    int step = 0;
 
     // --- barre : a qui appartiennent les profils, filtres, pagination ---------
     const GlRect& bar = GL_BarreInfo;
@@ -1149,7 +1329,16 @@ void DrawUiGlossyGames(GlossyGamesModel& gm, int& activeTab, float screenW, floa
     Img(GA_ICON_MS, bar.x + 20.0f, barCy - AssetH(GA_ICON_MS) * 0.5f);
     sprintf(buf, Tr(STR_GAMES_PROFILES_FOR_FMT), gm.mouseName ? gm.mouseName : Tr(STR_GLOSSY_NONE));
     Text(g_fontGBody, 24.0f, bar.x + 52.0f, barCy, Rgb(kTxt2), buf, AL_L, 420.0f);
-    {
+    if (open) {
+        sprintf(buf, "\xE2\x80\xB9  %s", Tr(STR_GAMES_BACK));
+        const float w = TextW(g_fontGBodyM, 24.0f, buf) + 36.0f, x = bar.x + bar.w - w - 12.0f;
+        Hit h = HitRect("##gm_back", x, bar.y + 8.0f, w, bar.h - 16.0f);
+        if (takeFocus) FocusLastItem();
+        s_dl->AddRectFilled(P(x, bar.y + 8.0f), P(x + w, bar.y + bar.h - 8.0f), Rgb(kGold, h.hot ? 60 : 25), 4.0f * s_k);
+        s_dl->AddRect(P(x, bar.y + 8.0f), P(x + w, bar.y + bar.h - 8.0f), Rgb(kGold, h.hot ? 255 : 150), 4.0f * s_k, ImDrawCornerFlags_All, 1.2f);
+        Text(g_fontGBodyM, 24.0f, x + w * 0.5f, barCy, Rgb(h.hot ? kGold : kTxt), buf, AL_M);
+        if (h.pressed) gm.reqClose = true;
+    } else {
         const StrId fl[2] = { STR_GAMES_FILTER_ALL, STR_GAMES_FILTER_PROFILE };
         float fx = 520.0f;
         for (int k = 0; k < 2; k++) {
@@ -1162,12 +1351,12 @@ void DrawUiGlossyGames(GlossyGamesModel& gm, int& activeTab, float screenW, floa
                 s_dl->AddRect(P(fx, bar.y + 8.0f), P(fx + w, bar.y + bar.h - 8.0f), Rgb(kGold, on ? 220 : 120), 4.0f * s_k, ImDrawCornerFlags_All, 1.2f);
             }
             Text(on ? g_fontGBodyM : g_fontGBody, 24.0f, fx + w * 0.5f, barCy, Rgb(on ? kGold : kTxt), Tr(fl[k]), AL_M);
-            if (h.pressed && gm.filter != k) { gm.filter = k; gm.scrollRow = 0; }
+            if (h.pressed && gm.filter != k) { gm.filter = k; s_focus = 0; s_pos = 0.0f; }
             fx += w + 10.0f;
         }
     }
     // compteur + "Supprimer tous les profils" (double confirmation)
-    {
+    if (!open) {
         int profiles = 0;
         for (int i = 0; i < gm.gameCount; i++) if (gm.games[i].hasProfile) profiles++;
         sprintf(buf, Tr(profiles <= 1 ? STR_GAMES_COUNT1_FMT : STR_GAMES_COUNT_FMT), gm.gameCount, profiles);
@@ -1187,70 +1376,117 @@ void DrawUiGlossyGames(GlossyGamesModel& gm, int& activeTab, float screenW, floa
             }
         }
     }
-    // pagination : "11-20 / 57" + fleches
-    if (gm.scrollRow > maxRow) gm.scrollRow = maxRow;
-    if (gm.scrollRow < 0) gm.scrollRow = 0;
-    {
-        const int a = n ? gm.scrollRow * kCols + 1 : 0;
-        int b = (gm.scrollRow + kRows) * kCols; if (b > n) b = n;
-        sprintf(buf, "%d\xE2\x80\x93%d / %d", a, b, n);
+    if (open) {
+        DrawGameSheet(gm, activeTab);
+        gm.visible[0] = gm.selected; gm.visibleCount = 1;
+        gm.focusGame = gm.selected; gm.settled = true;
+    } else {
+        // position: "3 / 57" and the arrows
         const float right = bar.x + bar.w - 20.0f;
         Hit hn = HitRect("##gm_next", right - 30.0f, bar.y + 6.0f, 30.0f, bar.h - 12.0f);
         Hit hp = HitRect("##gm_prev", right - 66.0f, bar.y + 6.0f, 30.0f, bar.h - 12.0f);
-        Text(g_fontGTitle, 34.0f, right - 15.0f, barCy - 2.0f, Rgb(gm.scrollRow < maxRow ? (hn.hot ? kGold : kTxt) : 0x3A4A5E), "\xE2\x80\xBA", AL_M);
-        Text(g_fontGTitle, 34.0f, right - 51.0f, barCy - 2.0f, Rgb(gm.scrollRow > 0 ? (hp.hot ? kGold : kTxt) : 0x3A4A5E), "\xE2\x80\xB9", AL_M);
+        Text(g_fontGTitle, 34.0f, right - 15.0f, barCy - 2.0f, Rgb(wrap || s_focus < n - 1 ? (hn.hot ? kGold : kTxt) : 0x3A4A5E), "\xE2\x80\xBA", AL_M);
+        Text(g_fontGTitle, 34.0f, right - 51.0f, barCy - 2.0f, Rgb(wrap || s_focus > 0 ? (hp.hot ? kGold : kTxt) : 0x3A4A5E), "\xE2\x80\xB9", AL_M);
+        sprintf(buf, "%d / %d", n ? s_focus + 1 : 0, n);
         Text(g_fontGBody, 24.0f, right - 80.0f, barCy, Rgb(kTxt2), buf, AL_R);
-        if (hn.pressed) gm.scrollRow += kRows;
-        if (hp.pressed) gm.scrollRow -= kRows;
-    }
-    // molette sur la grille = une rangee
-    if (io.MousePos.x < 800.0f * s_k && io.MousePos.y > 150.0f * s_k && io.MouseWheel != 0.0f)
-        gm.scrollRow += io.MouseWheel < 0.0f ? 1 : -1;
-    if (gm.scrollRow > maxRow) gm.scrollRow = maxRow;
-    if (gm.scrollRow < 0) gm.scrollRow = 0;
+        step = (hn.pressed ? 1 : 0) - (hp.pressed ? 1 : 0);
 
-    // --- grille des pochettes -------------------------------------------------
-    gm.firstVisible = gm.gameCount; gm.lastVisible = -1;
-    if (n == 0) {
-        TextWrap(g_fontGBody, 25.0f, kGridX + 20.0f, kGridY + 40.0f, 700.0f, Rgb(kTxt2), Tr(STR_GAMES_EMPTY));
-    }
-    for (int slot = 0; slot < kCols * kRows; slot++) {
-        const int li = gm.scrollRow * kCols + slot;
-        if (li >= n) break;
-        const int gi = s_list[li];
-        const GlossyGame& g = gm.games[gi];
-        if (gi < gm.firstVisible) gm.firstVisible = gi;
-        if (gi > gm.lastVisible) gm.lastVisible = gi;
-        const float x = kGridX + 9.0f + (slot % kCols) * kColW, y = kGridY + (slot / kCols) * kRowH;
-        sprintf(buf, "##gm_tile%u", g.titleId);
-        Hit h = HitRect(buf, x, y, kCovW, kRowH - 12.0f);
-        const bool sel = (gi == gm.selected);
-        Img((sel || h.hot) ? GA_COVER_FRAME_F : GA_COVER_FRAME, x, y);
-        CoverImage(g.cover, g.coverW, g.coverH, x + 3.0f, y + 3.0f, kCovW - 6.0f, kCovH - 6.0f, g.titleId, g.name);
-        if (g.hasProfile) {
-            // pastille "profil" en haut a droite de la pochette
-            s_dl->AddCircleFilled(P(x + kCovW - 14.0f, y + 14.0f), 9.0f * s_k, Rgb(0x10161F, 230));
-            s_dl->AddCircleFilled(P(x + kCovW - 14.0f, y + 14.0f), 6.0f * s_k, Rgb(kGold));
+        gm.visibleCount = 0; gm.focusGame = -1; gm.settled = false;
+        if (n == 0) {
+            TextWrap(g_fontGBody, 25.0f, 290.0f, 300.0f, 700.0f, Rgb(kTxt2), Tr(STR_GAMES_EMPTY));
+            if (!gm.auroraFound) TextWrap(g_fontGSmall, 20.0f, 290.0f, 400.0f, 700.0f, Rgb(kTxt3), Tr(STR_GAMES_NO_AURORA));
+        } else {
+            // One button as wide as the row: nothing lies left or right of it, so the pad's
+            // left / right stay here and move the games.
+            Hit row = HitRect("##gm_row", 44.0f, 150.0f, 1192.0f, 360.0f);
+            if (takeFocus) FocusLastItem();
+            const bool hovered = ImGui::IsItemHovered(), focused = ImGui::GetFocusID() == ImGui::GetItemID();
+            if (focused && !s_blockHits) step += (NavStep(ImGuiNavInput_DpadRight) ? 1 : 0) - (NavStep(ImGuiNavInput_DpadLeft) ? 1 : 0);
+            if (hovered && io.MouseWheel != 0.0f) step += io.MouseWheel < 0.0f ? 1 : -1;
+
+            // nearest games first: drawn backwards, and main.cpp reads their covers in this order
+            const int base = (int)floorf(s_pos + 0.5f), side = s_pos >= (float)base ? 1 : -1;
+            float dist[GLOSSY_GAMES_NEAR];
+            for (int k = 0; k <= 10; k++) {
+                if (wrap && 2 * k > n) break;
+                for (int t = 0; t < (k == 0 || (wrap && 2 * k == n) ? 1 : 2); t++) {
+                    int li = base + (t ? -side : side) * k;
+                    const float d = (float)li - s_pos;
+                    if (wrap) li = ((li % n) + n) % n;
+                    else if (li < 0 || li >= n) continue;
+                    dist[gm.visibleCount] = d;
+                    gm.visible[gm.visibleCount++] = s_list[li];
+                }
+            }
+            const bool still = s_pos == (float)s_focus;
+            for (int k = gm.visibleCount - 1; k >= 0; k--) {
+                const TilePose p = PoseAt(dist[k]);
+                if (p.alpha < 0.02f) continue;
+                const GlossyGame& g = gm.games[gm.visible[k]];
+                const float f = fabsf(dist[k]) < 1.0f ? 1.0f - fabsf(dist[k]) : 0.0f;
+                DrawGameTile(g, gm.bigCover && gm.bigTid == g.titleId ? gm.bigCover : g.cover, p, f * (focused || hovered ? 1.0f : 0.5f));
+            }
+            if (row.pressed) {
+                int hit = -1;   // a mouse click: the nearest tile under it; the pad's A: the centre one
+                if (hovered && io.MouseReleased[0]) {
+                    for (int k = 0; k < gm.visibleCount && hit < 0; k++) {
+                        const TilePose p = PoseAt(dist[k]);
+                        if (p.alpha < 0.02f) continue;
+                        const float mx = io.MousePos.x / s_k, my = io.MousePos.y / s_k;
+                        const ImVec2 a = p.Corner(-kTileW * 0.5f, -kTileH * 0.5f), b = p.Corner(kTileW * 0.5f, kTileH * 0.5f);
+                        if (mx >= a.x && mx <= b.x && my >= kRowCy - kTileH * 0.5f * p.s && my <= kRowCy + kTileH * 0.5f * p.s) hit = k;
+                    }
+                    if (hit > 0 || (hit == 0 && !still)) step += (int)floorf(s_pos + dist[hit] + 0.5f) - s_focus;
+                } else hit = 0;
+                if (hit == 0 && step == 0) { gm.selected = s_list[s_focus]; gm.reqSelect = true; }
+            }
+            if (step) {
+                s_focus += step;
+                if (!wrap) s_focus = s_focus < 0 ? 0 : (s_focus >= n ? n - 1 : s_focus);
+                s_stillSince = ImGui::GetTime();
+            }
+            // glide: at most 4 tiles behind, never endless
+            float delta = (float)s_focus - s_pos;
+            if (delta > 4.0f) s_pos = s_focus - 4.0f;
+            if (delta < -4.0f) s_pos = s_focus + 4.0f;
+            delta = (float)s_focus - s_pos;
+            const float dt = io.DeltaTime > 0.1f ? 0.1f : io.DeltaTime;
+            s_pos += delta * (1.0f - expf(-dt * 9.0f));
+            if (fabsf((float)s_focus - s_pos) < 0.01f) s_pos = (float)s_focus;
+            if (wrap) {   // both move by whole turns: the glide is not broken
+                while (s_focus >= n) { s_focus -= n; s_pos -= n; }
+                while (s_focus < 0)  { s_focus += n; s_pos += n; }
+            }
+            gm.focusGame = s_list[s_focus];
+            gm.settled = s_pos == (float)s_focus && ImGui::GetTime() - s_stillSince > 0.25;
+
+            // under the row: the game's name, what it has, how to open it
+            const GlossyGame& g = gm.games[gm.focusGame];
+            Text(g_fontGTitle, 38.0f, kRowCx, 544.0f, Rgb(0xF2F5F8), g.name, AL_M, 1100.0f);
+            const char* c1 = Tr(g.hasProfile ? STR_GAMES_HAS_PROFILE : STR_GAMES_NO_PROFILE);
+            const char* c2 = gm.infoTid == g.titleId && gm.aimState ? Tr(STR_GAMES_AIM) : 0;
+            const unsigned k1 = g.hasProfile ? kGold : 0x8FA2B8;
+            const float w1 = Chip(0, 0, c1, k1, false), w2 = c2 ? Chip(0, 0, c2, 0x9BE36A, false) + 12.0f : 0.0f;
+            const float x1 = kRowCx - (w1 + w2) * 0.5f;
+            Chip(x1, 578.0f, c1, k1, true);
+            if (c2) Chip(x1 + w1 + 12.0f, 578.0f, c2, 0x9BE36A, true);
+            Text(g_fontGSmall, 20.0f, kRowCx, 640.0f, Rgb(kTxt3), Tr(STR_GAMES_PICK), AL_M);
         }
-        TextWrap(sel ? g_fontGBodyM : g_fontGBody, 20.0f, x, y + kCovH + 6.0f, kCovW,
-                 Rgb(sel || h.hot ? kGold : kTxt), g.name);
-        if (h.pressed && gm.selected != gi) { gm.selected = gi; gm.reqSelect = true; }
     }
+    }   // !panelOnly
 
     // --- panneau du jeu selectionne --------------------------------------------
     const float px = 816.0f, py = 150.0f, pw = 420.0f;
+    if (gm.selected < 0 || gm.selected >= gm.gameCount || gm.reqSelect) return;   // browsing (just opened: drawn next frame)
     Img(GA_GAMES_PANEL, px, py);
-    if (gm.selected < 0 || gm.selected >= gm.gameCount) {
-        TextWrap(g_fontGBody, 24.0f, px + 24.0f, py + 30.0f, pw - 48.0f, Rgb(kTxt2), Tr(STR_GAMES_PICK));
-        if (!gm.auroraFound)
-            TextWrap(g_fontGSmall, 20.0f, px + 24.0f, py + 120.0f, pw - 48.0f, Rgb(kTxt3), Tr(STR_GAMES_NO_AURORA));
-        return;
-    }
     const GlossyGame& g = gm.games[gm.selected];
-    const float cx = px + 16.0f, cy = py + 16.0f, cw = 118.0f, ch = 160.0f;   // reduite le 2026-09-25 : place pour l'anti-zone morte
-    CoverImage(gm.bigCover ? gm.bigCover : g.cover, gm.bigCover ? gm.bigW : g.coverW, gm.bigCover ? gm.bigH : g.coverH,
-               cx, cy, cw, ch, g.titleId, g.name);
-    s_dl->AddRect(P(cx, cy), P(cx + cw, cy + ch), Rgb(0x4C6079), 2.0f * s_k, ImDrawCornerFlags_All, 1.0f);
+    // reduite le 2026-09-25 : place pour l'anti-zone morte ; sans pochette sur la fiche du jeu Windows (noCover)
+    const float cx = px + 16.0f, cy = py + 16.0f, cw = gm.noCover ? -16.0f : 118.0f, ch = 160.0f;
+    if (!gm.noCover) {
+        CoverImage(gm.bigCover ? gm.bigCover : g.cover, gm.bigCover ? gm.bigW : g.coverW, gm.bigCover ? gm.bigH : g.coverH,
+                   cx, cy, cw, ch, g.titleId, g.name);
+        s_dl->AddRect(P(cx, cy), P(cx + cw, cy + ch), Rgb(0x4C6079), 2.0f * s_k, ImDrawCornerFlags_All, 1.0f);
+    }
     float ty = cy + 2.0f;
     {
         // Nom : cliquable pour le renommer (souligne au survol) ; en saisie,
@@ -1480,6 +1716,19 @@ void StepNumber(float cx, float cy, int n) {
 
 static bool s_reportReq = false;   // "Send a report" pressed on How it works (main.cpp takes it)
 bool UiGlossyTakeReportRequest() { const bool r = s_reportReq; s_reportReq = false; return r; }
+static bool s_portMapReq = false;   // "Map your USB ports" pressed on Troubleshooting (main.cpp takes it)
+bool UiGlossyTakePortMapRequest() { const bool r = s_portMapReq; s_portMapReq = false; return r; }
+static GlossyHealth s_health;          // Health Check (2026-12-06)
+static unsigned s_healthChoices = 0;
+static int s_healthShownFrame = -10;   // ImGui frame the topic was last drawn
+static bool s_healthSet = false;       // the Windows Studio never fills it: old text there
+void UiGlossySetHealth(const GlossyHealth& h) { s_health = h; s_healthSet = true; }
+bool UiGlossyHealthShown() { return ImGui::GetFrameCount() - s_healthShownFrame <= 2; }
+unsigned UiGlossyReportChoices() { return s_healthChoices; }
+static char s_healthDesc[600] = "";
+static bool s_descReq = false;
+bool UiGlossyTakeDescribeRequest() { const bool r = s_descReq; s_descReq = false; return r; }
+void UiGlossySetDescription(const char* utf8) { strncpy(s_healthDesc, utf8 ? utf8 : "", sizeof(s_healthDesc) - 1); s_healthDesc[sizeof(s_healthDesc) - 1] = 0; }
 static int s_htTopic = 0;
 void UiGlossyHowToTopic(int t) { if (t >= 0 && t < 5) s_htTopic = t; }   // screenshots
 
@@ -1607,28 +1856,86 @@ void DrawUiGlossyHowTo(int& activeTab, float screenW, float screenH) {
         }
     } else if (s_topic == 2) {
         // Shortcut chip, then what it does.
-        const char* keys[10] = { "BACK + START", "F5 / F6", "F10 / F11", "F7 / F8   F3 / F4", "F1 / F2", "F9", "F12",
-                                 "Windows", "Windows + I", Tr(STR_HT2_K_SCROLL) };
-        const StrId what[10] = { STR_HT2_K_QB, STR_HT2_K_SENS, STR_HT2_K_DZ, STR_HT2_K_ADZ, STR_HT2_K_SM,
-                                 STR_HT2_K_F9, STR_HT2_K_F12, STR_HT2_K_WIN, STR_HT2_K_WINI, STR_HT2_K_PLAYERS };
+        const char* keys[12] = { "BACK + START", "F5 / F6", "F10 / F11", "F7 / F8   F3 / F4", "F1 / F2", "F9", "F12",
+                                 "Windows", "Windows + I", "Windows + Shift + S", "Windows + Shift + X / D / R", Tr(STR_HT2_K_SCROLL) };
+        const StrId what[12] = { STR_HT2_K_QB, STR_HT2_K_SENS, STR_HT2_K_DZ, STR_HT2_K_ADZ, STR_HT2_K_SM,
+                                 STR_HT2_K_F9, STR_HT2_K_F12, STR_HT2_K_WIN, STR_HT2_K_WINI, STR_HT2_K_SWAP, STR_HT2_K_PAUSE, STR_HT2_K_PLAYERS };
         y += 4.0f;
         const float chipW = 200.0f;
-        for (int i = 0; i < 10; i++) {
-            const float cy = y + 18.0f;
-            s_dl->AddRectFilled(P(x, cy - 15.0f), P(x + chipW, cy + 15.0f), Rgb(0x1C2838), 6.0f * s_k);
-            s_dl->AddRect(P(x, cy - 15.0f), P(x + chipW, cy + 15.0f), Rgb(0x4A5E78), 6.0f * s_k, ImDrawCornerFlags_All, 1.0f);
+        for (int i = 0; i < 12; i++) {
+            const float cy = y + 14.0f;
+            s_dl->AddRectFilled(P(x, cy - 13.0f), P(x + chipW, cy + 13.0f), Rgb(0x1C2838), 6.0f * s_k);
+            s_dl->AddRect(P(x, cy - 13.0f), P(x + chipW, cy + 13.0f), Rgb(0x4A5E78), 6.0f * s_k, ImDrawCornerFlags_All, 1.0f);
             Text(g_fontGBodyM, 20.0f, x + chipW * 0.5f, cy, Rgb(kGold), keys[i], AL_M, chipW - 10.0f);
             const float th = TextWrap(g_fontGBody, 20.0f, x + chipW + 18.0f, cy - 11.0f, w - chipW - 18.0f, Rgb(kTxt), Tr(what[i]));
-            y += (th > 30.0f ? th + 10.0f : 34.0f);
+            y += (th > 30.0f ? th + 7.0f : 31.0f);
         }
-        TextWrap(g_fontGSmall, 18.0f, x, y + 6.0f, w, Rgb(kTxt3), Tr(STR_HT2_K_FOOT));
+        TextWrap(g_fontGSmall, 18.0f, x, y + 3.0f, w, Rgb(kTxt3), Tr(STR_HT2_K_FOOT));
     } else if (s_topic == 3) {
         HtParas(Tr(STR_HT2_B4), x, y, w, 21.0f);
         if (PgButton("##ht_go3", btnX, btnY, false, Tr(STR_HT2_GO_PROF), true)) activeTab = 1;
     } else {
-        HtParas(Tr(STR_HT2_B5), x, y, w, 21.0f);
+        // Health Check (2026-12-06, HB): the setup's state, what happened, then Send.
+        s_healthShownFrame = ImGui::GetFrameCount();
+        if (!s_healthSet) {
+            HtParas(Tr(STR_HT2_B5), x, y, w, 21.0f);
+        } else {
+        const GlossyHealth& hc = s_health;
+        char val[48];
+        const StrId rowName[5] = { STR_HC_PLUGIN, STR_HC_SAMEVER, STR_HC_XBDM, STR_HC_NET, STR_HC_PORTS };
+        for (int i = 0; i < 5; i++) {
+            bool ok;
+            if (i == 0) { ok = hc.plugin; _snprintf(val, sizeof(val) - 1, "%s%s%s", Tr(ok ? STR_HC_YES : STR_HC_NO), hc.pluginVer[0] ? "  v" : "", hc.pluginVer); }
+            else if (i == 1) { ok = hc.sameVer; _snprintf(val, sizeof(val) - 1, "%s", Tr(ok ? STR_HC_YES : STR_HC_NO)); }
+            else if (i == 2) { ok = hc.xbdm; _snprintf(val, sizeof(val) - 1, "%s", Tr(ok ? STR_HC_YES : STR_HC_NO)); }
+            else if (i == 3) { ok = hc.net; _snprintf(val, sizeof(val) - 1, "%s", Tr(ok ? STR_HC_YES : STR_HC_NO)); }
+            else {
+                ok = hc.portsTotal > 0 && hc.portsSeen >= hc.portsTotal;
+                if (hc.portsTotal > 0) _snprintf(val, sizeof(val) - 1, "%d / %d", hc.portsSeen, hc.portsTotal);
+                else _snprintf(val, sizeof(val) - 1, "%d", hc.portsSeen);
+            }
+            val[sizeof(val) - 1] = 0;
+            const float ry = y + 14.0f + i * 34.0f;
+            // The ports row is never an error: it fills up as the player plugs things in.
+            s_dl->AddCircleFilled(P(x + 10.0f, ry), 7.0f * s_k, ok ? Rgb(0x5DC21E) : (i == 4 ? Rgb(kGold) : Rgb(0xE04848)), 16);
+            Text(g_fontGBody, 22.0f, x + 30.0f, ry, Rgb(kTxt), Tr(rowName[i]), AL_L, w * 0.55f);
+            Text(g_fontGBodyM, 22.0f, x + w * 0.62f, ry, Rgb(ok ? 0xF2F5F8 : kTxt2), val, AL_L, w * 0.38f);
+        }
+        y += 14.0f + 5 * 34.0f;
+        Text(g_fontGBodyM, 22.0f, x, y + 4.0f, Rgb(kGold), Tr(STR_HC_WHAT), AL_L, w);
+        y += 24.0f;
+        const StrId chip[PR_CHOICE_COUNT] = { STR_HC_C_FREEZE, STR_HC_C_REBOOT, STR_HC_C_MOUSE, STR_HC_C_KEYBOARD,
+                                              STR_HC_C_CONTROLLER, STR_HC_C_WIFI, STR_HC_C_OTHER };
+        const float cg = 8.0f, cw = (w - cg * (PR_CHOICE_COUNT - 1)) / PR_CHOICE_COUNT, ch = 40.0f;
+        for (int i = 0; i < PR_CHOICE_COUNT; i++) {
+            const float cx = x + i * (cw + cg);
+            sprintf(id, "##hc_c%d", i);
+            Hit hc2 = HitRect(id, cx, y, cw, ch);
+            if (hc2.pressed) s_healthChoices ^= (1u << i);
+            const bool on = (s_healthChoices >> i) & 1;
+            s_dl->AddRectFilled(P(cx, y), P(cx + cw, y + ch), on ? Rgb(kGold) : (hc2.hot ? Rgb(0x3A4E6A) : Rgb(0x1C2838)), 8.0f * s_k);
+            s_dl->AddRect(P(cx, y), P(cx + cw, y + ch), Rgb(on ? kGold : 0x4A5E78), 8.0f * s_k, ImDrawCornerFlags_All, 1.0f);
+            Text(g_fontGBodyM, 18.0f, cx + cw * 0.5f, y + ch * 0.5f, Rgb(on ? 0x1B2740 : 0xF2F5F8), Tr(chip[i]), AL_M, cw - 8.0f);
+        }
+        y += ch + 12.0f;
+        {   // The player's own words (2026-12-06, HB): a freeze stops the log, the player saw it.
+            const float fh = 40.0f;
+            Hit hd = HitRect("##hc_desc", x, y, w, fh);
+            if (hd.pressed) s_descReq = true;
+            s_dl->AddRectFilled(P(x, y), P(x + w, y + fh), Rgb(0x0B121C), 8.0f * s_k);
+            s_dl->AddRect(P(x, y), P(x + w, y + fh), Rgb(hd.hot ? kGold : 0x4A5E78), 8.0f * s_k, ImDrawCornerFlags_All, hd.hot ? 2.0f : 1.0f);
+            Text(g_fontGBody, 19.0f, x + 14.0f, y + fh * 0.5f, Rgb(s_healthDesc[0] ? 0xF2F5F8 : kTxt3),
+                 s_healthDesc[0] ? s_healthDesc : Tr(STR_HC_DESC), AL_L, w - 28.0f);
+            y += fh + 10.0f;
+        }
+        // After a send the thanks take the hint's place: three lines fit above the buttons.
+        if (hc.lastSend != 1) y += TextWrap(g_fontGSmall, 18.0f, x, y, w, Rgb(kTxt3), Tr(STR_HC_HINT)) + 6.0f;
+        if (hc.lastSend == 1) TextWrap(g_fontGSmall, 18.0f, x, y, w, Rgb(0x5DC21E), Tr(STR_REPORT_SENT_NEXT));
+        else if (hc.lastSend == 2 || !hc.net) TextWrap(g_fontGSmall, 18.0f, x, y, w, Rgb(hc.lastSend == 2 ? 0xF0A040 : kTxt2), Tr(STR_HC_OFFLINE));
+        }
         if (PgButton("##ht_rep", btnX, btnY, false, Tr(STR_HT2_SEND_REPORT), true)) s_reportReq = true;
         if (PgButton("##ht_go4", btnX - 250.0f, btnY, false, Tr(STR_HT2_GO_KM))) activeTab = 0;
+        if (PgButton("##ht_ports", btnX - 500.0f, btnY, false, Tr(STR_PM_OPEN))) s_portMapReq = true;
     }
 }
 
@@ -2028,6 +2335,334 @@ int DrawUiGlossyReport(const char* problemLine, float screenW, float screenH) {
     return choice;
 }
 
+
+// USB port assistant (2026-12-03, HB: "like the wizard": plug into front right, then front left,
+// then the rear ports one by one; show the console's information; green background, see-through
+// frame). The console drawings are diagrams per model (Fat / Slim / E), not photos: the rear port
+// order is not documented, so a rear step takes any rear port not done yet.
+namespace {
+
+const unsigned kOkGreen = 0x7FD43A;
+
+// One USB-A socket centred on (cx, cy). state: 0 free, 1 done, 3 in use. lit: the port asked for now.
+void PwSocket(float cx, float cy, int state, bool lit, bool darkBody) {
+    const float w = 30.0f, h = 13.0f;
+    if (lit) {
+        const float a = 0.5f + 0.5f * sinf((float)ImGui::GetTime() * 6.0f);
+        s_dl->AddRect(P(cx - w * 0.5f - 6.0f, cy - h * 0.5f - 6.0f), P(cx + w * 0.5f + 6.0f, cy + h * 0.5f + 6.0f),
+                      Rgb(kGold, (int)(90 + 165 * a)), 5.0f * s_k, ImDrawCornerFlags_All, 2.5f);
+        s_dl->AddRect(P(cx - w * 0.5f - 11.0f, cy - h * 0.5f - 11.0f), P(cx + w * 0.5f + 11.0f, cy + h * 0.5f + 11.0f),
+                      Rgb(kGold, (int)(60 * a)), 8.0f * s_k, ImDrawCornerFlags_All, 3.0f);
+        // Arrow above, bouncing.
+        const float ay = cy - h * 0.5f - 18.0f - 5.0f * a;
+        s_dl->AddTriangleFilled(P(cx - 8.0f, ay - 10.0f), P(cx + 8.0f, ay - 10.0f), P(cx, ay), Rgb(kGold));
+    }
+    const ImU32 fill = state == 1 ? Rgb(kOkGreen) : state == 3 ? Rgb(0x6B7480) : Rgb(darkBody ? 0x050607 : 0x2A2F35);
+    s_dl->AddRectFilled(P(cx - w * 0.5f, cy - h * 0.5f), P(cx + w * 0.5f, cy + h * 0.5f), fill, 2.0f * s_k);
+    s_dl->AddRect(P(cx - w * 0.5f, cy - h * 0.5f), P(cx + w * 0.5f, cy + h * 0.5f), Rgb(darkBody ? 0x5A6470 : 0x8C96A0), 2.0f * s_k);
+    if (state == 1) {   // tick
+        s_dl->AddLine(P(cx - 6.0f, cy), P(cx - 2.0f, cy + 4.0f), Rgb(0x10220A), 2.4f);
+        s_dl->AddLine(P(cx - 2.0f, cy + 4.0f), P(cx + 7.0f, cy - 4.0f), Rgb(0x10220A), 2.4f);
+    } else if (state == 0) {
+        s_dl->AddRectFilled(P(cx - w * 0.5f + 4.0f, cy - 2.0f), P(cx + w * 0.5f - 4.0f, cy + 2.5f), Rgb(darkBody ? 0x3A424C : 0xB8C0C8), 1.0f * s_k);
+    }
+}
+
+// Glossy body: rounded base, light top half, bright top edge.
+void PwBody(float x, float y, float w, float h, unsigned base, unsigned shine, float r) {
+    s_dl->AddRectFilled(P(x + 4.0f, y + 8.0f), P(x + w + 4.0f, y + h + 10.0f), Rgb(0x000000, 90), r * s_k);   // shadow
+    s_dl->AddRectFilled(P(x, y), P(x + w, y + h), Rgb(base), r * s_k);
+    s_dl->AddRectFilledMultiColor(P(x + r * 0.5f, y + 2.0f), P(x + w - r * 0.5f, y + h * 0.48f),
+                                  Rgb(shine, 70), Rgb(shine, 70), Rgb(shine, 0), Rgb(shine, 0));
+    s_dl->AddLine(P(x + r, y + 1.5f), P(x + w - r, y + 1.5f), Rgb(0xFFFFFF, 110), 1.2f);
+}
+
+// Which socket a step lights: front ports are steps 0 (right) and 1 (left), rear port r is step 2 + r.
+int PwSocketState(const GlossyPortWizard& wz, int step) { return step < wz.stepCount ? wz.state[step] : 0; }
+bool PwLit(const GlossyPortWizard& wz, int step) { return wz.family > 0 && wz.step == step && wz.step < wz.stepCount; }
+
+// One socket over the line art (HB's drawings, console_art.h): the drawing shows the socket itself,
+// so only its state is painted on top. sw, sh = socket size on screen.
+void PwArtSocket(float cx, float cy, float sw, float sh, int state, bool lit) {
+    if (state == 1 || state == 3) {
+        s_dl->AddRectFilled(P(cx - sw * 0.5f, cy - sh * 0.5f), P(cx + sw * 0.5f, cy + sh * 0.5f),
+                            state == 1 ? Rgb(kOkGreen, 230) : Rgb(0x8A94A0, 210), 2.0f * s_k);
+        if (state == 1) {   // tick
+            s_dl->AddLine(P(cx - 6.0f, cy), P(cx - 2.0f, cy + 4.0f), Rgb(0x10220A), 2.4f);
+            s_dl->AddLine(P(cx - 2.0f, cy + 4.0f), P(cx + 7.0f, cy - 4.0f), Rgb(0x10220A), 2.4f);
+        }
+    }
+    if (lit) {
+        const float a = 0.5f + 0.5f * sinf((float)ImGui::GetTime() * 6.0f);
+        s_dl->AddRectFilled(P(cx - sw * 0.5f, cy - sh * 0.5f), P(cx + sw * 0.5f, cy + sh * 0.5f), Rgb(kGold, (int)(60 + 90 * a)), 2.0f * s_k);
+        s_dl->AddRect(P(cx - sw * 0.5f - 5.0f, cy - sh * 0.5f - 5.0f), P(cx + sw * 0.5f + 5.0f, cy + sh * 0.5f + 5.0f),
+                      Rgb(kGold, (int)(110 + 145 * a)), 5.0f * s_k, ImDrawCornerFlags_All, 2.5f);
+        const float ay = cy - sh * 0.5f - 12.0f - 5.0f * a;   // arrow above, bouncing
+        s_dl->AddTriangleFilled(P(cx - 8.0f, ay - 10.0f), P(cx + 8.0f, ay - 10.0f), P(cx, ay), Rgb(kGold));
+    }
+}
+
+// HB's line drawing of the model, fitted into (x, y, w, h); false when the texture is missing.
+bool PwConsoleArtImage(const GlossyPortWizard& wz, int family, bool back, float x, float y, float w, float h) {
+    if (!s_consoleArt || family < 1 || family > 3) return false;
+    const int i = ConsoleArtIndex(family, back);
+    const UiSkinTex& t = s_consoleArt[i];
+    const ConsoleArtSpec& a = g_consoleArt[i];
+    if (!t.present) return false;
+    const float sc = (w / a.w < h / a.h) ? w / a.w : h / a.h;
+    const float dw = a.w * sc, dh = a.h * sc, dx = x + (w - dw) * 0.5f, dy = y + (h - dh) * 0.5f;
+    s_dl->AddImage(t.tex, P(dx + 3.0f, dy + 5.0f), P(dx + dw + 3.0f, dy + dh + 5.0f), ImVec2(0, 0), ImVec2(1, 1), Rgb(0x000000, 110));   // shadow
+    s_dl->AddImage(t.tex, P(dx, dy), P(dx + dw, dy + dh), ImVec2(0, 0), ImVec2(1, 1), Rgb(0xD6F2FF, 240));
+    const float sw = 38.0f * sc, sh = 17.0f * sc;
+    for (int s = 0; s < a.sockets; s++) {
+        const int step = back ? 2 + s : s;   // front: [front-right, front-left]; rear in the order done
+        PwArtSocket(dx + a.sx[s] * sc, dy + a.sy[s] * sc, sw, sh, PwSocketState(wz, step), PwLit(wz, step));
+    }
+    Text(g_fontGSmall, 16.0f, x + w * 0.5f, y + h + 22.0f, Rgb(kTxt3), Tr(back ? STR_PW_REAR_VIEW : STR_PW_FRONT_VIEW), AL_M, w);
+    return true;
+}
+
+// Console diagram. back = rear view. family 1 Fat, 2 Slim, 3 E.
+void PwConsoleArt(const GlossyPortWizard& wz, int family, bool back, float x, float y, float w, float h) {
+    if (PwConsoleArtImage(wz, family, back, x, y, w, h)) return;
+    const bool fat = family == 1, e = family == 3;
+    const unsigned base = fat ? 0xE4E8EC : e ? 0x1C1F23 : 0x111417;
+    const bool dark = !fat;
+    PwBody(x, y, w, h, base, fat ? 0xFFFFFF : 0xB8C8D8, fat ? 18.0f : 12.0f);
+    const int rear = fat ? 1 : e ? 2 : 3;
+    if (!back) {
+        if (fat) {   // concave front panel, disc tray, ring of light
+            s_dl->AddRectFilled(P(x + 16.0f, y + 10.0f), P(x + w - 16.0f, y + h - 10.0f), Rgb(0xD3D9DF), 10.0f * s_k);
+            s_dl->AddLine(P(x + w * 0.18f, y + h * 0.36f), P(x + w * 0.70f, y + h * 0.36f), Rgb(0x8E98A2), 2.0f);
+            const float rx = x + w - 52.0f, ry = y + h * 0.36f;
+            s_dl->AddCircleFilled(P(rx, ry), 17.0f * s_k, Rgb(0xC2CAD2), 32);
+            s_dl->AddCircle(P(rx, ry), 13.0f * s_k, Rgb(kOkGreen), 32, 3.0f);
+            s_dl->AddCircleFilled(P(rx, ry), 7.0f * s_k, Rgb(0xEEF2F5), 24);
+            s_dl->AddRect(P(x + w - 132.0f, y + h - 60.0f), P(x + w - 30.0f, y + h - 22.0f), Rgb(0xA6B0BA), 6.0f * s_k, ImDrawCornerFlags_All, 1.5f);
+        } else if (e) {   // two-tone: matte top, glossy band
+            s_dl->AddRectFilled(P(x, y + h * 0.62f), P(x + w, y + h), Rgb(0x08090B), 12.0f * s_k, ImDrawCornerFlags_Bot);
+            s_dl->AddLine(P(x + 10.0f, y + h * 0.62f), P(x + w - 10.0f, y + h * 0.62f), Rgb(0x5A6470), 1.0f);
+            s_dl->AddLine(P(x + w * 0.16f, y + h * 0.34f), P(x + w * 0.64f, y + h * 0.34f), Rgb(0x3A424C), 2.0f);
+            s_dl->AddRectFilled(P(x + w - 66.0f, y + h * 0.26f), P(x + w - 44.0f, y + h * 0.42f), Rgb(kOkGreen, 200), 4.0f * s_k);
+        } else {   // Slim: vents on the left, glowing power button
+            for (int r = 0; r < 5; r++)
+                for (int c = 0; c < 9; c++)
+                    s_dl->AddCircleFilled(P(x + 26.0f + c * 9.0f, y + 26.0f + r * 9.0f), 2.0f * s_k, Rgb(0x2C333B), 8);
+            s_dl->AddLine(P(x + w * 0.34f, y + h * 0.34f), P(x + w * 0.74f, y + h * 0.34f), Rgb(0x3A424C), 2.0f);
+            const float px = x + w - 50.0f, py = y + h * 0.34f;
+            s_dl->AddCircleFilled(P(px, py), 13.0f * s_k, Rgb(kOkGreen, 60), 24);
+            s_dl->AddCircle(P(px, py), 8.0f * s_k, Rgb(kOkGreen), 24, 2.5f);
+        }
+        // The two front ports, side by side: left = step 1, right = step 0.
+        const float py = y + h - 41.0f;
+        PwSocket(x + w - 104.0f, py, PwSocketState(wz, 1), PwLit(wz, 1), dark);
+        PwSocket(x + w - 58.0f, py, PwSocketState(wz, 0), PwLit(wz, 0), dark);
+    } else {
+        // Rear: vents, AV / HDMI / network / power blocks, then the USB row.
+        for (int i = 0; i < 6; i++)
+            s_dl->AddLine(P(x + 22.0f, y + 24.0f + i * 10.0f), P(x + w * 0.42f, y + 24.0f + i * 10.0f), Rgb(dark ? 0x2A3038 : 0xB4BCC4), 3.0f);
+        s_dl->AddRectFilled(P(x + w * 0.52f, y + 22.0f), P(x + w * 0.70f, y + 44.0f), Rgb(dark ? 0x2A3038 : 0x9AA4AE), 4.0f * s_k);
+        s_dl->AddRectFilled(P(x + w * 0.74f, y + 22.0f), P(x + w * 0.82f, y + 44.0f), Rgb(dark ? 0x2A3038 : 0x9AA4AE), 3.0f * s_k);
+        s_dl->AddRectFilled(P(x + w - 52.0f, y + 20.0f), P(x + w - 22.0f, y + 50.0f), Rgb(dark ? 0x2A3038 : 0x9AA4AE), 8.0f * s_k);
+        const float py = y + h - 44.0f, gap = 54.0f, x0 = x + w * 0.5f - (rear - 1) * gap * 0.5f;
+        for (int r = 0; r < rear; r++)   // sockets fill from the left in the order the player did them
+            PwSocket(x0 + r * gap, py, PwSocketState(wz, 2 + r), PwLit(wz, 2 + r), dark);
+    }
+    Text(g_fontGSmall, 16.0f, x + w * 0.5f, y + h + 22.0f, Rgb(kTxt3), Tr(back ? STR_PW_REAR_VIEW : STR_PW_FRONT_VIEW), AL_M, w);
+}
+
+void PwStepLabel(int step, char* out, size_t size) {
+    if (step == 0) _snprintf(out, size - 1, "%s", Tr(STR_PW_FRONT_R));
+    else if (step == 1) _snprintf(out, size - 1, "%s", Tr(STR_PW_FRONT_L));
+    else _snprintf(out, size - 1, Tr(STR_PW_REAR_FMT), step - 1);
+    out[size - 1] = 0;
+}
+
+// Translucent glossy frame on the green page.
+void PwFrame(float x, float y, float w, float h) {
+    s_dl->AddRectFilled(P(x, y), P(x + w, y + h), Rgb(0x0B1420, 140), 16.0f * s_k);
+    s_dl->AddRectFilledMultiColor(P(x + 8.0f, y + 2.0f), P(x + w - 8.0f, y + 70.0f),
+                                  Rgb(0xFFFFFF, 18), Rgb(0xFFFFFF, 18), Rgb(0xFFFFFF, 0), Rgb(0xFFFFFF, 0));
+    s_dl->AddRect(P(x, y), P(x + w, y + h), Rgb(kGold, 210), 16.0f * s_k, ImDrawCornerFlags_All, 2.0f);
+    s_dl->AddRect(P(x - 3.0f, y - 3.0f), P(x + w + 3.0f, y + h + 3.0f), Rgb(kGold, 40), 18.0f * s_k, ImDrawCornerFlags_All, 3.0f);
+}
+
+bool PwButton(const char* id, float x, float y, float w, float h, const char* label, bool primary) {
+    Hit hb = HitRect(id, x, y, w, h);
+    s_dl->AddRectFilled(P(x, y), P(x + w, y + h), hb.hot ? Rgb(kGold) : Rgb(primary ? 0x2E6A1E : 0x24344A, 230), 10.0f * s_k);
+    s_dl->AddRectFilledMultiColor(P(x + 4.0f, y + 2.0f), P(x + w - 4.0f, y + h * 0.45f),
+                                  Rgb(0xFFFFFF, 30), Rgb(0xFFFFFF, 30), Rgb(0xFFFFFF, 0), Rgb(0xFFFFFF, 0));
+    s_dl->AddRect(P(x, y), P(x + w, y + h), hb.hot ? Rgb(kGold) : Rgb(primary ? kOkGreen : 0x4A5E78, 200), 10.0f * s_k, ImDrawCornerFlags_All, 1.2f);
+    Text(g_fontGBodyM, 21.0f, x + w * 0.5f, y + h * 0.5f, Rgb(hb.hot ? 0x1B2740 : 0xF2F5F8), label, AL_M, w - 14.0f);
+    return hb.pressed;
+}
+
+} // namespace
+
+int DrawUiGlossyPortWizard(GlossyPortWizard& wz, float screenW, float screenH) {
+    (void)screenH;
+    s_k  = screenW / 1280.0f;
+    s_dl = ImGui::GetWindowDrawList();
+    s_blockHits = false;
+    Img(GA_BG_PAGE_HALF, 0.0f, 0.0f);   // the green page, waves included
+    BgWaves();
+    const float fx = 40.0f, fy = 36.0f, fw = 1200.0f, fh = 648.0f;
+    PwFrame(fx, fy, fw, fh);
+    Text(g_fontGTitle, 34.0f, fx + 32.0f, fy + 42.0f, Rgb(kGold), Tr(STR_PM_T), AL_L, fw - 64.0f);
+    s_dl->AddRectFilledMultiColor(P(fx + 32.0f, fy + 66.0f), P(fx + 32.0f + fw * 0.5f, fy + 68.0f),
+                                  Rgb(kOkGreen, 200), Rgb(kOkGreen, 0), Rgb(kOkGreen, 0), Rgb(kOkGreen, 200));
+    int choice = 0;
+    char buf[160];
+
+    // --- Unknown model: the player picks it -------------------------------------
+    if (wz.family == 0) {
+        Text(g_fontGBodyM, 26.0f, fx + fw * 0.5f, fy + 120.0f, Rgb(kTxt), Tr(STR_PW_CHOOSE), AL_M, fw - 64.0f);
+        const StrId names[3] = { STR_PW_FAT, STR_PW_SLIM, STR_PW_E };
+        for (int i = 0; i < 3; i++) {
+            const float tw = 340.0f, th = 330.0f, tx = fx + 60.0f + i * (tw + 30.0f), ty = fy + 160.0f;
+            _snprintf(buf, sizeof(buf) - 1, "##pw_fam%d", i);
+            buf[sizeof(buf) - 1] = 0;
+            Hit ht = HitRect(buf, tx, ty, tw, th);
+            if (i == 1) ImGui::SetItemDefaultFocus();
+            s_dl->AddRectFilled(P(tx, ty), P(tx + tw, ty + th), Rgb(0x101C2C, 200), 12.0f * s_k);
+            s_dl->AddRect(P(tx, ty), P(tx + tw, ty + th), ht.hot ? Rgb(kGold) : Rgb(0x3A4E6A), 12.0f * s_k, ImDrawCornerFlags_All, ht.hot ? 2.5f : 1.2f);
+            PwConsoleArt(wz, i + 1, false, tx + 30.0f, ty + 50.0f, tw - 60.0f, 150.0f);
+            Text(g_fontGTitle, 28.0f, tx + tw * 0.5f, ty + th - 50.0f, Rgb(ht.hot ? kGold : kTxt), Tr(names[i]), AL_M, tw - 20.0f);
+            if (ht.pressed) choice = 11 + i;
+        }
+        if (PwButton("##pw_cancel", fx + fw - 300.0f, fy + fh - 74.0f, 268.0f, 50.0f, Tr(STR_PM_CANCEL), false)) choice = 4;
+        return choice;
+    }
+
+    // --- Left: the console card -----------------------------------------------------
+    const float cx = fx + 30.0f, cy = fy + 90.0f, cw = 440.0f;
+    s_dl->AddRectFilled(P(cx, cy), P(cx + cw, cy + 530.0f), Rgb(0x0E1A2A, 120), 12.0f * s_k);
+    s_dl->AddRect(P(cx, cy), P(cx + cw, cy + 530.0f), Rgb(0x34506E, 200), 12.0f * s_k, ImDrawCornerFlags_All, 1.0f);
+    const bool back = wz.step >= 2 && wz.step < wz.stepCount;
+    PwConsoleArt(wz, wz.family, back, cx + 16.0f, cy + 40.0f, cw - 32.0f, 190.0f);
+    const int rear = wz.stepCount - 2;
+    const StrId famName[4] = { STR_PW_FAT, STR_PW_FAT, STR_PW_SLIM, STR_PW_E };
+    char ports[48];
+    _snprintf(ports, sizeof(ports) - 1, Tr(STR_PW_PORTS_FMT), wz.stepCount, rear);
+    ports[sizeof(ports) - 1] = 0;
+    char kern[16];
+    _snprintf(kern, sizeof(kern) - 1, "%u", wz.kernel);
+    kern[sizeof(kern) - 1] = 0;
+    const char* rows[5][2] = { { Tr(STR_PW_MODEL), Tr(famName[wz.family]) }, { Tr(STR_PW_BOARD), wz.board },
+                               { Tr(STR_PW_SMC), wz.smc }, { Tr(STR_PW_KERNEL), kern }, { Tr(STR_PW_PORTS), ports } };
+    for (int i = 0; i < 5; i++) {
+        const float ry = cy + 300.0f + i * 42.0f;
+        if (i) s_dl->AddLine(P(cx + 24.0f, ry - 21.0f), P(cx + cw - 24.0f, ry - 21.0f), Rgb(0x26384E), 1.0f);
+        Text(g_fontGSmall, 19.0f, cx + 28.0f, ry, Rgb(kTxt3), rows[i][0], AL_L, 150.0f);
+        Text(g_fontGBodyM, 22.0f, cx + 180.0f, ry, Rgb(i == 0 ? kGold : kTxt), rows[i][1], AL_L, cw - 200.0f);
+    }
+
+    // --- Right: the step, the list, the buttons ---------------------------------------
+    const float rx = cx + cw + 30.0f, rw = fx + fw - 30.0f - rx;
+    float y = fy + 104.0f;
+    if (!wz.pluginAlive) {
+        y += TextWrap(g_fontGBodyM, 20.0f, rx, y, rw, Rgb(0xFF8A6A), Tr(STR_PM_NOPLUGIN)) + 10.0f;
+    }
+    const bool done = wz.step >= wz.stepCount;
+    if (!done) {
+        // Progress dots.
+        _snprintf(buf, sizeof(buf) - 1, Tr(STR_PW_STEP_FMT), wz.step + 1, wz.stepCount);
+        buf[sizeof(buf) - 1] = 0;
+        Text(g_fontGSmall, 20.0f, rx, y + 10.0f, Rgb(kTxt2), buf, AL_L, 200.0f);
+        for (int i = 0; i < wz.stepCount; i++) {
+            const float dx = rx + 220.0f + i * 26.0f;
+            const unsigned col = wz.state[i] == 1 ? kOkGreen : i == wz.step ? kGold : 0x3A4E6A;
+            s_dl->AddCircleFilled(P(dx, y + 10.0f), (i == wz.step ? 7.0f : 5.5f) * s_k, Rgb(col), 16);
+        }
+        y += 36.0f;
+        Text(g_fontGBody, 22.0f, rx, y + 12.0f, Rgb(kTxt), Tr(STR_PW_PLUG), AL_L, rw);
+        char label[48];
+        PwStepLabel(wz.step, label, sizeof(label));
+        Text(g_fontGTitle, 44.0f, rx, y + 56.0f, Rgb(kGold), label, AL_L, rw);
+        y += 86.0f;
+        y += TextWrap(g_fontGSmall, 19.0f, rx, y, rw, Rgb(kTxt2), Tr(back ? STR_PW_SUB_REAR : STR_PW_SUB_FRONT)) + 14.0f;
+        // Status line.
+        if (wz.sameAs >= 0) {
+            char other[48];
+            PwStepLabel(wz.sameAs, other, sizeof(other));
+            _snprintf(buf, sizeof(buf) - 1, Tr(STR_PW_SAME_FMT), other);
+            buf[sizeof(buf) - 1] = 0;
+            y += TextWrap(g_fontGBodyM, 20.0f, rx, y, rw, Rgb(0xFFB45A), buf) + 8.0f;
+        } else {
+            const int dots = 1 + (int)(ImGui::GetTime() * 2.0) % 3;
+            _snprintf(buf, sizeof(buf) - 1, "%s%s", Tr(STR_PW_WAITING), dots == 1 ? "." : dots == 2 ? ".." : "...");
+            buf[sizeof(buf) - 1] = 0;
+            Text(g_fontGBodyM, 21.0f, rx, y + 10.0f, Rgb(kTxt), buf, AL_L, rw);
+            y += 30.0f;
+        }
+        if (wz.replugHint) y += TextWrap(g_fontGSmall, 18.0f, rx, y, rw, Rgb(kMsg), Tr(STR_PW_REPLUG)) + 6.0f;
+    } else {
+        Text(g_fontGTitle, 32.0f, rx, y + 14.0f, Rgb(kOkGreen), Tr(STR_PW_DONE_T), AL_L, rw);
+        y += 40.0f;
+        y += TextWrap(g_fontGBody, 20.0f, rx, y, rw, Rgb(kTxt), Tr(STR_PW_DONE_TEXT)) + 10.0f;
+    }
+
+    // The checklist.
+    const float ly = fy + fh - 96.0f - wz.stepCount * 34.0f;
+    for (int i = 0; i < wz.stepCount; i++) {
+        const float ry = ly + i * 34.0f;
+        char label[48];
+        PwStepLabel(i, label, sizeof(label));
+        const int st = wz.state[i];
+        const unsigned col = st == 1 ? kOkGreen : st == 3 ? 0x8C96A0 : (i == wz.step && !done) ? kGold : 0x3A4E6A;
+        s_dl->AddCircleFilled(P(rx + 9.0f, ry), 7.0f * s_k, Rgb(col), 16);
+        Text(g_fontGBodyM, 20.0f, rx + 26.0f, ry, Rgb(st == 1 || (i == wz.step && !done) ? 0xF2F5F8 : kTxt2), label, AL_L, 220.0f);
+        const char* what = st == 1 ? wz.port[i] : st == 2 ? Tr(STR_PW_ST_SKIPPED) : st == 3 ? Tr(STR_PW_ST_OCCUPIED) : Tr(STR_PW_ST_TODO);
+        if (st == 3 && wz.port[i][0]) { _snprintf(buf, sizeof(buf) - 1, "%s  %s", wz.port[i], what); buf[sizeof(buf) - 1] = 0; what = buf; }
+        Text(g_fontGBody, 19.0f, rx + 250.0f, ry, Rgb(st == 1 ? kOkGreen : kTxt3), what, AL_L, rw - 260.0f);
+    }
+
+    const float by = fy + fh - 74.0f, bh = 50.0f;
+    if (!done) {
+        const float bw = (rw - 30.0f) / 4.0f;
+        if (PwButton("##pw_busy", rx, by, bw, bh, Tr(STR_PW_OCCUPIED_BTN), false)) choice = 1;
+        if (PwButton("##pw_skip", rx + (bw + 10.0f), by, bw, bh, Tr(STR_PW_SKIP), false)) choice = 2;
+        if (PwButton("##pw_again", rx + (bw + 10.0f) * 2, by, bw, bh, Tr(STR_PW_RESTART), false)) choice = 3;
+        if (PwButton("##pw_cancel", rx + (bw + 10.0f) * 3, by, bw, bh, Tr(STR_PM_CANCEL), false)) choice = 4;
+    } else {
+        const float bw = (rw - 20.0f) / 3.0f;
+        if (PwButton("##pw_send", rx, by, bw, bh, Tr(STR_PW_SAVE_SEND), true)) choice = 5;
+        ImGui::SetItemDefaultFocus();
+        if (PwButton("##pw_save", rx + bw + 10.0f, by, bw, bh, Tr(STR_PW_SAVE), false)) choice = 6;
+        if (PwButton("##pw_again", rx + (bw + 10.0f) * 2, by, bw, bh, Tr(STR_PW_RESTART), false)) choice = 3;
+    }
+    return choice;
+}
+
+// New USB port (2026-12-03, HB: a small, discreet message instead of the report page): one line
+// over the info bar. Clicks under it are blocked while it shows (UiGlossySetToast).
+void UiGlossySetToast(bool on) { s_toastOn = on; }
+
+int DrawUiGlossyPortToast(const char* text, float screenW, float screenH) {
+    (void)screenH;
+    s_k  = screenW / 1280.0f;
+    s_dl = ImGui::GetForegroundDrawList();
+    const bool saveBlock = s_blockHits;
+    s_blockHits = false;
+    const float x = kToastX, y = kToastY, w = kToastW, h = kToastH;
+    s_dl->AddRectFilled(P(x, y), P(x + w, y + h), Rgb(0x14321C, 225), 10.0f * s_k);
+    s_dl->AddRect(P(x, y), P(x + w, y + h), Rgb(kOkGreen, 200), 10.0f * s_k, ImDrawCornerFlags_All, 1.4f);
+    s_dl->AddCircleFilled(P(x + 22.0f, y + h * 0.5f), 6.0f * s_k, Rgb(kOkGreen), 16);
+    const float bw = 150.0f, bh = 32.0f, by = y + (h - bh) * 0.5f;
+    Text(g_fontGBody, 18.0f, x + 38.0f, y + h * 0.5f, Rgb(kTxt), text, AL_L, w - 38.0f - 2 * bw - 30.0f);
+    int c = 0;
+    const char* ids[2] = { "##toast_yes", "##toast_later" };
+    const StrId labels[2] = { STR_PW_TOAST_YES, STR_PW_TOAST_LATER };
+    for (int i = 0; i < 2; i++) {
+        const float bx = x + w - 10.0f - (2 - i) * bw - (1 - i) * 8.0f;
+        Hit hb = HitRect(ids[i], bx, by, bw, bh);
+        s_dl->AddRectFilled(P(bx, by), P(bx + bw, by + bh), hb.hot ? Rgb(kGold) : Rgb(i == 0 ? 0x2E6A1E : 0x24344A), 8.0f * s_k);
+        Text(g_fontGBodyM, 18.0f, bx + bw * 0.5f, by + bh * 0.5f, Rgb(hb.hot ? 0x1B2740 : 0xF2F5F8), Tr(labels[i]), AL_M, bw - 10.0f);
+        if (hb.pressed) c = i + 1;
+    }
+    s_blockHits = saveBlock;
+    return c;
+}
 
 // ============================================================================
 // PAGE AFFICHAGE EN JEU (2026-11-01) : apercu a gauche, reglages a droite.
@@ -2584,7 +3219,7 @@ void UiGlossyDemoPadAsk() { s_pendCell = 0; s_pendBtn = 3; }
 
 static void PadMainPage(GlossyPadModel& pm, double now, ImGuiIO& io, unsigned newBits) {
     char buf[128];
-    const bool editable = (pm.hasEntry && pm.hasAxes) || pm.isXbox;
+    const bool editable = (pm.hasEntry && pm.hasAxes) || pm.isXbox || pm.newFromPc;
 
     // capture: next pad button pressed while a cell waits.
     // 2026-12-01 (HB, generic USB pad driving the Studio): the A that opened the capture
@@ -2686,14 +3321,31 @@ static void PadMainPage(GlossyPadModel& pm, double now, ImGuiIO& io, unsigned ne
         Text(g_fontGBody, 25.0f, x + w1, p.labelY, Rgb(kTxt), buf);
     }
     if (!editable)      Text(g_fontGBody, 22.0f, 670.0f, 622.0f, Rgb(kMsg), Tr(STR_PAD_NOENTRY), AL_M, 500.0f);
+    else if (pm.axisPrompt) Text(g_fontGBody, 24.0f, 670.0f, 622.0f, Rgb(kGold), pm.axisPrompt, AL_M, 500.0f);
     else if (capturing) Text(g_fontGBody, 24.0f, 670.0f, 622.0f, Rgb(kMsg), Tr(STR_PAD_PRESS), AL_M, 500.0f);
     else if (pm.isXbox) TextWrap(g_fontGSmall, 17.0f, 430.0f, 606.0f, 480.0f, Rgb(kTxt3), Tr(STR_PAD_XBOX_HELP));
+    if (pm.axisButton) {   // Windows: guided stick capture of a new controller, in the game selector's place
+        const float gw = TextW(g_fontGBodyM, 22.0f, pm.axisButton) + 40.0f, gx = 670.0f - gw * 0.5f, gy = 652.0f;
+        Hit ha = HitRect("##gp_axes", gx, gy - 17.0f, gw, 34.0f);
+        s_dl->AddRectFilled(P(gx, gy - 17.0f), P(gx + gw, gy + 17.0f), Rgb(ha.hot ? 0x3A3216 : 0x1C2838), 8.0f * s_k);
+        s_dl->AddRect(P(gx, gy - 17.0f), P(gx + gw, gy + 17.0f), Rgb(kGold), 8.0f * s_k, ImDrawCornerFlags_All, 1.5f * s_k);
+        Text(g_fontGBodyM, 22.0f, 670.0f, gy, Rgb(ha.hot ? kGold : kTxt), pm.axisButton, AL_M, gw);
+        if (ha.pressed) pm.reqAxisButton = true;
+    } else
     {   // game the macros and turbo belong to (click: next known game)
         sprintf(buf, Tr(STR_PAD_GAME_FMT), pm.gameLabel ? pm.gameLabel : Tr(STR_PAD_GAME_ALL));
-        const float gw = TextW(g_fontGBodyM, 22.0f, buf) + 28.0f, gx = 670.0f - gw * 0.5f, gy = 652.0f;
+        const float sw = pm.shareButton ? TextW(g_fontGBodyM, 20.0f, pm.shareButton) + 28.0f : 0.0f;   // Windows: share pill on its right
+        const float gw = TextW(g_fontGBodyM, 22.0f, buf) + 28.0f, gx = 670.0f - (gw + (sw > 0.0f ? sw + 12.0f : 0.0f)) * 0.5f, gy = 652.0f;
+        if (sw > 0.0f) {
+            const float sx = gx + gw + 12.0f;
+            Hit hs = HitRect("##gp_share", sx, gy - 17.0f, sw, 34.0f);
+            s_dl->AddRectFilled(P(sx, gy - 17.0f), P(sx + sw, gy + 17.0f), Rgb(hs.hot ? 0x3A3216 : 0x1C2838), 8.0f * s_k);
+            Text(g_fontGBodyM, 20.0f, sx + sw * 0.5f, gy, Rgb(hs.hot ? kGold : 0xC8D2DE), pm.shareButton, AL_M, sw);
+            if (hs.pressed) pm.reqShare = true;
+        }
         Hit hg = HitRect("##gp_game", gx, gy - 17.0f, gw, 34.0f);
         s_dl->AddRectFilled(P(gx, gy - 17.0f), P(gx + gw, gy + 17.0f), Rgb(hg.hot ? 0x3A3216 : 0x1C2838), 8.0f * s_k);
-        Text(g_fontGBodyM, 22.0f, 670.0f, gy, Rgb(hg.hot ? kGold : kTxt), buf, AL_M, gw);
+        Text(g_fontGBodyM, 22.0f, gx + gw * 0.5f, gy, Rgb(hg.hot ? kGold : kTxt), buf, AL_M, gw);
         if (hg.pressed && editable) pm.reqGameNext = true;
         if (hg.hot) ImGui::SetTooltip("%s", Tr(STR_PAD_MACROS_HELP));
     }

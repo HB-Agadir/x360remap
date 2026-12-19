@@ -30,6 +30,18 @@ struct usb_hid_descriptor {
 };
 #pragma pack(pop)
 
+// Report descriptor length from the configuration descriptor, where the HID descriptor follows the
+// interface descriptor: for controllers that refuse GET_DESCRIPTOR(HID). `p`: 18 readable bytes at
+// the interface descriptor. 0 when that is not what is there. Little-endian, as on the wire.
+inline uint16_t HidReportLengthAfterInterface(const uint8_t* p) {
+	if (p[0] != 9 || p[1] != 4 || p[9] < 9 || p[10] != 0x21 || p[15] != 0x22) return 0;
+	const uint16_t len = (uint16_t)(p[16] | (p[17] << 8));
+	return len <= 4096 ? len : 0;
+}
+// Length asked when it is unknown: the device answers with what it has. Low byte 0xFF on purpose,
+// a firmware that keeps 8 bits still sends 255 bytes.
+#define HID_REPORT_DESC_FALLBACK_LEN 1023
+
 struct usb_interface_descriptor {
 	uint8_t bLength;              // Size of this descriptor in bytes (9)
 	uint8_t bDescriptorType;      // INTERFACE descriptor type (4)

@@ -17,6 +17,7 @@
 #include "model_win.h"
 #include "platform_win.h"
 #include "win_i18n.h"
+#include "xenia_pad_win.h"
 #include "../../X360Remap/camera_learn.h"
 #include "../../application/aurora_library.h"
 #include "../../application/overlay_settings.h"
@@ -42,7 +43,7 @@ const char* const kReloadLine = "mappings reloaded";
 
 enum JobType { JOB_PULL, JOB_PUSH, JOB_LOGS, JOB_SWITCH, JOB_SCAN, JOB_COVER,
                JOB_CHECK_INSTALL, JOB_BACKUP, JOB_INSTALL, JOB_FIX_INI,
-               JOB_CHECK_UPDATE, JOB_DOWNLOAD_UPDATE, JOB_AURORA_SCRIPT, JOB_REBOOT, JOB_STATUS };
+               JOB_CHECK_UPDATE, JOB_DOWNLOAD_UPDATE, JOB_AURORA_SCRIPT, JOB_STUDIO_COVER, JOB_REBOOT, JOB_STATUS };
 
 struct PushFile {
     std::string name, local, base;
@@ -238,8 +239,19 @@ void RunInstallJob(FtpClient& ftp, const Job& job, const std::string& dir, JobRe
         if (o.result == SAFE_ERROR) { r.err = "X360RemapStudio.xex: " + o.err; return; }
     }
     if (job.type == JOB_AURORA_SCRIPT) {
-        if (!InstallAuroraScript(ftp, r.err)) return;
+        if (!InstallAuroraScript(ftp, dir, r.err)) return;
         r.auroraScriptWritten = true;
+    }
+    if (job.type == JOB_STUDIO_COVER) {
+        std::string asset;
+        if (!ResourceBytes(L"X360REMAP_COVER", asset)) { r.err = "the cover is missing from this build of the Studio"; return; }
+        const int n = InstallStudioCover(ftp, asset, r.err);
+        if (n == 0) r.err = L4("le Studio n'est pas encore dans Aurora : ajoute-le d'abord, puis réessaie",
+                               "the Studio is not in Aurora yet: add it first, then try again",
+                               "el Studio aún no está en Aurora: añádelo primero y reinténtalo",
+                               "o Studio ainda não está no Aurora: adicione-o primeiro e tente de novo");
+        r.ok = n > 0;
+        return;
     }
     if (job.type == JOB_FIX_INI) {
         const SafeWriteOutcome o = WriteLaunchIni(ftp, job.shown.iniFtpPath, job.shown.iniText, job.shown.fixedIni);
@@ -375,7 +387,11 @@ void RunJob(const Job& job, JobResult& r) {
             if (!Fetch(ftp, dir, kReadOnlyFiles[i], r)) return;
         std::string ignored;
         r.haveNames = ftp.ListNames(dir, r.remoteNames, ignored);
-        if (job.wantAurora) FindAurora(ftp, DriveOf(dir), r);
+        if (job.wantAurora) {
+            FindAurora(ftp, DriveOf(dir), r);
+            // The Studio folder may sit on a USB stick while Aurora is on the hard drive.
+            if (!r.auroraFound && DriveOf(dir) != "/Hdd1") FindAurora(ftp, "/Hdd1", r);
+        }
         r.ok = true;
         return;
     }
@@ -447,7 +463,7 @@ void RunJob(const Job& job, JobResult& r) {
     }
 
     if (job.type == JOB_CHECK_INSTALL || job.type == JOB_BACKUP || job.type == JOB_INSTALL || job.type == JOB_FIX_INI ||
-        job.type == JOB_AURORA_SCRIPT) {
+        job.type == JOB_AURORA_SCRIPT || job.type == JOB_STUDIO_COVER) {
         RunInstallJob(ftp, job, dir, r);
         return;
     }
@@ -459,6 +475,12 @@ void RunJob(const Job& job, JobResult& r) {
         _snprintf(stamp, sizeof(stamp) - 1, "%lu", (unsigned long)GetTickCount()); stamp[sizeof(stamp) - 1] = 0;
         std::string ignored;
         ftp.Upload(JoinRemote(dir, "pc_link.flag"), stamp, ignored);
+        // Who sends the problem reports (Settings): the console Studio adds it to each report.
+        static std::string s_reporter;   // worker thread only
+        const std::string reporter = std::string("name ") + job.cfg.reportName + "\r\ngithub " + job.cfg.reportGithub + "\r\n";
+        if (reporter != s_reporter && (job.cfg.reportName[0] || job.cfg.reportGithub[0] || !s_reporter.empty()) &&
+            ftp.Upload(JoinRemote(dir, "reporter.txt"), reporter, ignored))
+            s_reporter = reporter;
         bool found = false;
         if (!ftp.Download(JoinRemote(dir, "X360Remap_status.json"), r.status, found, r.err)) return;
         if (!found) r.status.clear();
@@ -708,6 +730,9 @@ void ApplyResult(const JobResult& r) {
         g_install.pluginVersionAfter = r.pluginVersionAfter;
     }
     if (r.ok && r.auroraScriptWritten) g_install.auroraScriptWritten = true;
+    if (r.ok && r.type == JOB_STUDIO_COVER)
+        plat::Toast("%s", L4("Jaquette envoyée - redémarre Aurora pour la voir", "Cover sent - restart Aurora to see it",
+                             "Carátula enviada - reinicia Aurora para verla", "Capa enviada - reinicie o Aurora para vê-la"));
     if (r.ok && r.launchIniWritten)
         plat::Toast("%s", L4("launch.ini corrigé (copie launch.ini.bak) - redémarre la console",
                              "launch.ini fixed (copy in launch.ini.bak) - restart the console",
@@ -897,6 +922,16 @@ void Pull() {
     Enqueue(job);
 }
 
+void RefreshAurora() {
+    if (Busy() || !HaveAddress()) return;
+    Job job;
+    job.type = JOB_LOGS;   // read-only files only: nothing of the user's settings is replaced
+    job.cfg = plat::Settings();
+    job.wantAurora = true;
+    g_auroraTried = true;
+    Enqueue(job);
+}
+
 void Push() {
     if (Busy() || !HaveAddress()) return;
     if (!IsStudioDir(plat::Settings().remoteDir)) {
@@ -1077,6 +1112,8 @@ void MarkUpdateSeen() {
 }
 
 void InstallAuroraSetupScript() { Job job; job.type = JOB_AURORA_SCRIPT; EnqueueInstallJob(job); }
+
+void SendStudioCover() { Job job; job.type = JOB_STUDIO_COVER; EnqueueInstallJob(job); }
 
 void RebootAndWait() {
     g_install.reboot = REBOOT_WAITING;

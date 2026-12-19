@@ -29,6 +29,7 @@
 struct AuroraTitle {
     uint32_t    titleId;
     std::string name;   // UTF-8, tel qu'Aurora l'affiche
+    std::string dir;    // Directory column ("\\Games\\...", "\\NetISO\\..."), empty if absent
 };
 
 // Parcourt content.db et renvoie chaque (TitleId, TitleName) trouve. La table
@@ -37,6 +38,11 @@ struct AuroraTitle {
 // lisible. Les doublons (meme TitleId, plusieurs disques) sont gardes une fois.
 // false si le fichier n'est pas une base SQLite lisible.
 bool ReadAuroraTitles(const unsigned char* db, size_t len, std::vector<AuroraTitle>& out);
+
+// Items of content.db whose folder is named `folder` (last part of Directory, any case). Their files
+// are in Data\\GameData\\<titleId>_<id>, 8 hex digits each. A homebrew has titleId 0.
+struct AuroraItem { uint32_t titleId, id; };
+void ReadAuroraItems(const unsigned char* db, size_t len, const std::string& folder, std::vector<AuroraItem>& out);
 
 // Types d'image d'un fichier .asset (index dans l'en-tete).
 enum AuroraAssetType { AURORA_ASSET_ICON = 0, AURORA_ASSET_BANNER = 1, AURORA_ASSET_BOXART = 2 };

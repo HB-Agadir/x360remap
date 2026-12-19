@@ -9,6 +9,7 @@
 // Build and run: tests\run_tests.ps1
 #include <cstdio>
 #include <cstring>
+#include <algorithm>
 #include <fstream>
 #include <iterator>
 #include <string>
@@ -27,11 +28,14 @@
 #include "../src/xenia_pad_win.h"
 #include "../src/studio_flow_win.h"
 #include "../src/pad_profile_win.h"
+#include "../src/mouse_stick_win.h"
 #include "../../X360Remap/mapping.h"
 #include "../../X360Remap/hud_layout.h"
 #include "../../X360Remap/camera_learn.h"
 #include "../../application/config_writer.h"
+#include "../../application/i18n.h"
 #include "../src/status_devices_win.h"
+#include "../src/shared_lines_win.h"
 
 static int g_failed = 0, g_passed = 0;
 #define CHECK(cond) do { if (cond) g_passed++; else { g_failed++; printf("FAILED line %d: %s\n", __LINE__, #cond); } } while (0)
@@ -204,6 +208,191 @@ static void TestRemoteGuards() {
 
 // GitHub answer (same shape as /releases, newest first): a preview, then a
 // release with a zip, then one with the two .xex attached.
+
+// --- Shared camera lines (2026-12-17) -------------------------------------------
+static const char* kMetroX = "v2 54510842 4B6AD04C 00000000 1 829B94E0 00000000 00000354 FFFFFFFC 1 -1 rad Metro 2033";
+static const char* kMetroC = "v2 54510842 4B6AD04C 00A60000 2 82992208 00000014 00000354 FFFFFFFC 1 -1 rad Metro console";
+
+static void TestSharedLineKeyIgnoresName() {
+    std::string k1, n1, k2, n2; uint32_t t1 = 0, t2 = 0;
+    CHECK(SharedLineKey(kMetroX, k1, n1, t1));
+    CHECK(SharedLineKey("v2  54510842 4B6AD04C 00000000 1 829B94E0 00000000 00000354 FFFFFFFC 1 -1 rad  X", k2, n2, t2));
+    CHECK(k1 == k2);
+    CHECK(t1 == 0x54510842u);
+    CHECK(n1 == "Metro 2033");
+    CHECK(k1.find("Metro") == std::string::npos);
+    CHECK(!SharedLineKey("# comment", k2, n2, t2));
+    CHECK(!SharedLineKey("", k2, n2, t2));
+}
+
+static void TestParseSharedAnswer() {
+    std::string k1, k2, n; uint32_t t;
+    SharedLineKey(kMetroX, k1, n, t);
+    SharedLineKey(kMetroC, k2, n, t);
+    const std::vector<SharedEntry> e = ParseSharedAnswer("ok\n3 " + k1 + " | Metro 2033\n1 " + k2 + " | \n");
+    CHECK(e.size() == 2);
+    if (e.size() == 2) {
+        CHECK(e[0].players == 3 && e[0].key == k1 && e[0].name == "Metro 2033");
+        CHECK(e[1].players == 1 && e[1].key == k2 && e[1].name.empty());
+    }
+}
+
+static void TestParseSharedAnswerGarbage() {
+    CHECK(ParseSharedAnswer("<html><body>error</body></html>").empty());
+    CHECK(ParseSharedAnswer("").empty());
+    CHECK(ParseSharedAnswer("ok\nabc\n").empty());
+    CHECK(ParseSharedAnswer("ok\n2 v2 54510842 4B6AD04C\n").empty());   // no " | "
+    CHECK(ParseSharedAnswer("ok\n2 garbage | x\n").empty());            // not a parsable line
+}
+
+static void TestSharedPostBody() {
+    CHECK(SharedPostBody(SHARED_XENIA, "0123456789abcdef0123456789abcdef", false, "v2 K", "Metro") ==
+          "x360remap-cam 1\nplatform xenia\nid 0123456789abcdef0123456789abcdef\nwhy found\nkey v2 K\nname Metro\n");
+    CHECK(SharedPostBody(SHARED_CONSOLE, "0123456789abcdef0123456789abcdef", true, "v2 K", "") ==
+          "x360remap-cam 1\nplatform console\nid 0123456789abcdef0123456789abcdef\nwhy works\nkey v2 K\nname \n");
+}
+
+static void TestInstallSkipsExistingBuild() {
+    std::string kx, kc, n; uint32_t t;
+    SharedLineKey(kMetroX, kx, n, t);
+    SharedLineKey(kMetroC, kc, n, t);
+    std::string kOther, kOther2;
+    SharedLineKey("v2 415608CB 4E6F2A10 01A40000 1 826E0A80 00000000 000035F4 FFFFFFFC -1 -1 deg MW3", kOther, n, t);
+    SharedLineKey("v2 415608CB 4E6F2A10 01A40000 1 826E0B00 00000000 000035F4 FFFFFFFC -1 -1 deg MW3 b", kOther2, n, t);
+    std::vector<std::string> local; local.push_back(kMetroC);
+    std::vector<SharedEntry> shared;
+    SharedEntry a = { 5, kx, "Metro 2033" };   // same build as the local line (stamp 4B6AD04C, size 0 vs A60000: see below)
+    SharedEntry b = { kConfirmPlayers, kOther, "MW3" };
+    SharedEntry c = { kConfirmPlayers + 1, kOther2, "MW3 b" };   // same build as b, more players: wins
+    SharedEntry d = { kConfirmPlayers - 1, "v2 11111111 00000001 00000000 0 00001000 00000000 00000000 00000000 1 -1 deg", "low" };
+    shared.push_back(a); shared.push_back(b); shared.push_back(c); shared.push_back(d);
+    // Metro's console line has image size 00A60000 and the Xenia one 00000000: not the same build
+    // by SameBuild, so give the local copy the Xenia key itself to test the "already has a line" rule.
+    local.push_back(kx);
+    const std::vector<std::string> add = SharedToInstall(local, shared);
+    CHECK(add.size() == 1);
+    if (add.size() == 1) CHECK(add[0].find("826E0B00") != std::string::npos && add[0].find("MW3 b") != std::string::npos);
+}
+
+
+static void TestXeniaFindsFromLog() {
+    const std::string log = std::string("[1] start\n[2] RESULT: ") + kMetroX + "\n[3] noise RESULT\n[4] RESULT: " + kMetroX +
+        "\n[5] RESULT: v2 415608CB 4E6F2A10 01A40000 1 826E0A80 00000000 000035F4 FFFFFFFC -1 -1 deg MW3\n[6] RESULT: nothing usable found\n";
+    const std::vector<std::string> k = XeniaFindsFromLog(log);
+    CHECK(k.size() == 2);
+}
+
+static void TestMigrateXeniaFinds() {
+    std::string kx, n; uint32_t t;
+    SharedLineKey(kMetroX, kx, n, t);
+    std::vector<std::string> console, xenia, finds(1, kx);
+    console.push_back("# header");
+    console.push_back(kMetroX);
+    console.push_back(kMetroC);
+    CHECK(MigrateXeniaFinds(console, xenia, finds) == 1);
+    CHECK(console.size() == 2 && console[0] == "# header" && console[1] == kMetroC);
+    CHECK(xenia.size() == 1 && xenia[0] == kMetroX);
+}
+
+static void TestMigrateXeniaFindsIdempotent() {
+    std::string kx, n; uint32_t t;
+    SharedLineKey(kMetroX, kx, n, t);
+    std::vector<std::string> console, xenia, finds(1, kx);
+    console.push_back(kMetroC);
+    xenia.push_back(kMetroX);
+    CHECK(MigrateXeniaFinds(console, xenia, finds) == 0);
+    CHECK(console.size() == 1 && xenia.size() == 1);
+    std::vector<std::string> none(1, "v2 11111111 00000001 00000000 0 00001000 00000000 00000000 00000000 1 -1 deg");
+    CHECK(MigrateXeniaFinds(console, xenia, none) == 0);
+    // in both files already: dropped from the console list, not added twice
+    console.push_back(kMetroX);
+    CHECK(MigrateXeniaFinds(console, xenia, finds) == 1);
+    CHECK(console.size() == 1 && xenia.size() == 1);
+}
+
+
+static void TestSharedStateRoundTrip() {
+    SharedState st;
+    st.id = "0123456789abcdef0123456789abcdef";
+    SharedMark(st.sent, SHARED_XENIA, "v2 K1");
+    SharedMark(st.tried, SHARED_CONSOLE, "v2 K2");
+    SharedMark(st.worked, SHARED_CONSOLE, "v2 K2");
+    const SharedState back = ParseSharedState(FormatSharedState(st));
+    CHECK(back.id == st.id);
+    CHECK(back.sent == st.sent && back.tried == st.tried && back.worked == st.worked);
+    CHECK(SharedHas(back.tried, SHARED_CONSOLE, "v2 K2") && !SharedHas(back.tried, SHARED_XENIA, "v2 K2"));
+}
+
+static void TestSharedStateNoResend() {
+    SharedState st;
+    CHECK(SharedShouldSend(st, SHARED_XENIA, "v2 K", false));
+    SharedMark(st.sent, SHARED_XENIA, "v2 K");
+    CHECK(!SharedShouldSend(st, SHARED_XENIA, "v2 K", false));
+    CHECK(SharedShouldSend(st, SHARED_CONSOLE, "v2 K", false));   // platforms apart
+    CHECK(SharedShouldSend(st, SHARED_XENIA, "v2 K", true));      // "works" is its own send
+    SharedMark(st.worked, SHARED_XENIA, "v2 K");
+    CHECK(!SharedShouldSend(st, SHARED_XENIA, "v2 K", true));
+}
+
+static void TestSharedCacheRoundTrip() {
+    std::string kx, kc, n; uint32_t t;
+    SharedLineKey(kMetroX, kx, n, t);
+    SharedLineKey(kMetroC, kc, n, t);
+    std::vector<SharedCacheGame> c(2);
+    c[0].title = 0x54510842; c[0].platform = SHARED_XENIA; c[0].when = 1000;
+    SharedEntry e1 = { 3, kx, "Metro 2033" }; c[0].entries.push_back(e1);
+    c[1].title = 0x54510842; c[1].platform = SHARED_CONSOLE; c[1].when = 90000;   // fetched, nothing shared
+    const std::vector<SharedCacheGame> back = ParseSharedCache(FormatSharedCache(c));
+    CHECK(back.size() == 2);
+    if (back.size() == 2) {
+        CHECK(back[0].title == 0x54510842u && back[0].platform == SHARED_XENIA && back[0].when == 1000);
+        CHECK(back[0].entries.size() == 1 && back[0].entries[0].key == kx && back[0].entries[0].players == 3);
+        CHECK(back[1].platform == SHARED_CONSOLE && back[1].entries.empty());
+    }
+    CHECK(SharedCacheFresh(1000, 1000 + 86399));
+    CHECK(!SharedCacheFresh(1000, 1000 + 86400));
+    CHECK(ParseSharedCache("garbage\nmore").empty());
+}
+
+
+static void TestSharedRowFor() {
+    // a line tried from the shared store and not yet confirmed: "It works" (review 2026-12-17)
+    CHECK(SharedRowFor(true, true, false, 1, false) == ROW_TEST_WORKS);
+    CHECK(SharedRowFor(true, true, true, 1, false) == ROW_TEST_DONE);
+    CHECK(SharedRowFor(true, true, false, kConfirmPlayers, false) == ROW_CONFIRMED);
+    CHECK(SharedRowFor(true, false, false, 1, false) == ROW_MINE);
+    CHECK(SharedRowFor(true, false, false, kConfirmPlayers + 1, false) == ROW_MINE_CONFIRMED);
+    CHECK(SharedRowFor(false, false, false, kConfirmPlayers, true) == ROW_OTHER_EXISTS);
+    CHECK(SharedRowFor(false, false, false, kConfirmPlayers, false) == ROW_CONFIRMED);
+    CHECK(SharedRowFor(false, false, false, kConfirmPlayers - 1, false) == ROW_TEST_TRY);
+    CHECK(SharedRowFor(false, true, false, 2, false) == ROW_TEST_TRY);    // tried, then put back: offer it again
+    CHECK(SharedRowFor(false, true, true, 2, false) == ROW_TEST_DONE);
+}
+
+static void TestSharedOwnLinesSkipsXenia() {
+    std::vector<std::string> console, xenia;
+    console.push_back(kMetroX);   // brought back by a Receive before the next Send
+    console.push_back(kMetroC);
+    xenia.push_back(kMetroX);
+    const std::vector<SharedOwn> own = SharedOwnLines(console, xenia);
+    CHECK(own.size() == 2);
+    int nx = 0, nc = 0;
+    for (size_t i = 0; i < own.size(); i++) (own[i].platform == SHARED_XENIA ? nx : nc)++;
+    CHECK(nx == 1 && nc == 1);
+}
+
+static void TestSharedKept() {
+    SharedState st;
+    SharedKeep(st, SHARED_CONSOLE, kMetroC);
+    const SharedState back = ParseSharedState(FormatSharedState(st));
+    LearnedCamera c;
+    CHECK(CamParseLine(kMetroC, &c));
+    CHECK(SharedKeptFor(back, SHARED_CONSOLE, c) == kMetroC);
+    CHECK(SharedKeptFor(back, SHARED_XENIA, c).empty());
+    SharedKeep(st, SHARED_CONSOLE, kMetroC);   // kept once
+    CHECK(st.kept.size() == 1);
+}
+
 static void TestReleaseParse() {
     const char* json =
         "[{\"id\":3,\"name\":\"X360Remap_1.3-preview_pre12\",\"prerelease\":true,\"draft\":false,\"published_at\":\"2026-10-18T10:15:41Z\","
@@ -253,6 +442,13 @@ static void TestLaunchIniFix() {
     // 5. no [Plugins] section
     CHECK(ProposeLaunchIniFix("[Settings]\nx = 1", "", kPluginDashPath, oldL, newL, fixed));
     CHECK(fixed == "[Settings]\nx = 1\n[Plugins]\nplugin1 = Hdd:\\X360Remap.xex\n");
+    // 7. Studio on the USB stick (HB 2026-12-12): the launch.ini line and Aurora's device follow it
+    CHECK(PluginDashPath("/Usb0/X360RemapStudio/") == "Usb:\\X360Remap.xex");
+    CHECK(PluginDashPath("/Hdd1/X360RemapStudio/") == "Hdd:\\X360Remap.xex");
+    CHECK(AuroraDeviceName("/Usb0/X360RemapStudio/") == "Usb0");
+    CHECK(AuroraSetupScript("Usb0").find("WHERE DeviceName = 'Usb0'") != std::string::npos);
+    CHECK(ProposeLaunchIniFix(d, "Hdd:\\X360Remap.xex", "Usb:\\X360Remap.xex", oldL, newL, fixed));
+    CHECK(newL == "plugin1 = Usb:\\X360Remap.xex");
 }
 
 // ---------------------------------------------------------------------------
@@ -311,7 +507,7 @@ static void TestFtpInstall(FtpClient& ftp) {
 
     // Aurora: the setup script lands in Aurora's utility scripts, ASCII only,
     // and the check sees "\X360RemapStudio" in its settings
-    CHECK(InstallAuroraScript(ftp, err));
+    CHECK(InstallAuroraScript(ftp, kDir, err));
     CHECK(ftp.Download(kAuroraScriptPath, data, found, err) && found && data == AuroraSetupScript());
     for (size_t i = 0; i < data.size(); i++) CHECK((unsigned char)data[i] < 128);
     CHECK(data.find("INSERT INTO Config.ScanPaths") != std::string::npos && data.find("'Applications'") != std::string::npos);
@@ -321,6 +517,23 @@ static void TestFtpInstall(FtpClient& ftp) {
     CHECK(CheckInstall(ftp, kDir, c, err) && c.auroraChecked && !c.auroraHasStudio);
     CHECK(ftp.Upload("/Game/Data/Databases/settings.db", std::string("SQLite format 3...\\X360RemapStudio..Applications"), err));
     CHECK(CheckInstall(ftp, kDir, c, err) && c.auroraHasStudio);
+
+    // the Studio's cover: only in its own folders, the picture before it kept as .bak
+    const std::string cover(5000, 'C');
+    const std::string gd = "/Game/Data/GameData/";
+    CHECK(ftp.Upload(gd + "00000000_000000E3/GC00000000.asset", "empty", err));
+    CHECK(InstallStudioCover(ftp, cover, err) == 2);
+    CHECK(ftp.Download(gd + "00000000_000000E3/GC00000000.asset", data, found, err) && found && data == cover);
+    CHECK(ftp.Download(gd + "00000000_000000E3/GC00000000.asset.bak", data, found, err) && found && data == "empty");
+    CHECK(ftp.Download(gd + "00000000_0000012C/GC00000000.asset", data, found, err) && found && data == cover);
+    CHECK(ftp.Download(gd + "00000000_00000028/GC00000000.asset", data, found, err) && !found);   // another homebrew
+    CHECK(ftp.Download(gd + "00000000_00000029/GC00000000.asset", data, found, err) && !found);   // a longer folder name
+    CHECK(InstallStudioCover(ftp, cover, err) == 2);                                               // again: unchanged is fine
+    std::string db;
+    CHECK(ftp.Download("/Game/Data/Databases/content.db", db, found, err) && found);
+    CHECK(ftp.Upload("/Game/Data/Databases/content.db", "not a database", err));
+    CHECK(InstallStudioCover(ftp, cover, err) == 0);                                               // the Studio is not in Aurora
+    CHECK(ftp.Upload("/Game/Data/Databases/content.db", db, err));
 
     // first install: the Studio folder is created, and creating it again is fine
     CHECK(ftp.MakeDir("/Hdd1/X360RemapStudioTest/", err));
@@ -620,6 +833,59 @@ static void WriteBytes(const std::string& path, const std::vector<uint8_t>& b) {
     f.write((const char*)b.data(), (std::streamsize)b.size());
 }
 
+// A controller set up from the PC (2026-12-12): the entry is written with its axes, the
+// plugin's own parser reads it back, and the buttons can then be saved on it.
+static void TestPadEntryFromPc() {
+    const std::string path = TempPath("x360r_pad_from_pc.json");
+    { std::ofstream f(path); f << "[]"; }
+    // unknown controller: X/Y left stick, Z/Rz right stick, Rx/Ry triggers
+    std::vector<uint16_t> usages; usages.push_back(0x30); usages.push_back(0x31); usages.push_back(0x32);
+    usages.push_back(0x35); usages.push_back(0x39);   // 0x39 hat: not an axis
+    HidAxisMapEntry axes[6];
+    const int n = plat::PadEntryAxes(0x1234, 0x5678, usages, axes);
+    CHECK(n == 4);
+    CHECK(CreatePadEntry(0x1234, 0x5678, axes, n, path.c_str()));
+    CHECK(LoadMappingsFromFile(path));
+    const HidDeviceMapping* m = FindMapping(0x1234, 0x5678);
+    CHECK(m && m->axisMapCount == 4);
+    if (m && m->axisMapCount == 4) CHECK(m->axisMap[3].usage == 0x35 && m->axisMap[3].field == &ButtonsReport::rz);
+    int btn[PAD_CELLS];
+    for (int i = 0; i < PAD_CELLS; i++) btn[i] = i;
+    CHECK(ApplyPadButtons(0x1234, 0x5678, btn, nullptr, 0, path.c_str()));
+    PadConfig cfg;
+    CHECK(ReadPadConfig(0x1234, 0x5678, cfg, path.c_str()) && cfg.hasAxes && cfg.btnIdx[0] == 0 && cfg.btnIdx[16] == 16);
+    // an entry that already has axes is kept as it is
+    HidAxisMapEntry one[1] = { axes[0] };
+    CHECK(CreatePadEntry(0x1234, 0x5678, one, 1, path.c_str()));
+    CHECK(LoadMappingsFromFile(path) && FindMapping(0x1234, 0x5678) && FindMapping(0x1234, 0x5678)->axisMapCount == 4);
+    // a controller of the SDL list gets the list's axes (2563:0575 "PS3 Controller": axes 0 1 2 3)
+    const int k = plat::PadEntryAxes(0x2563, 0x0575, usages, axes);
+    CHECK(k == 4);
+    DeleteFileA(path.c_str());
+    // guided capture: the axis that moved most, past 0.35, and not one already taken
+    std::vector<plat::PcAxisValue> base, now;
+    const plat::PcAxisValue b0 = { 0x30, 0.5f }, b1 = { 0x31, 0.5f }, b2 = { 0x32, 0.5f };
+    base.push_back(b0); base.push_back(b1); base.push_back(b2);
+    now = base; now[0].v = 1.0f; now[1].v = 0.6f;   // stick pushed right, a little up
+    std::vector<uint16_t> taken;
+    CHECK(plat::PickMovedAxis(base, now, taken) == 0x30);
+    taken.push_back(0x30);
+    CHECK(plat::PickMovedAxis(base, now, taken) == 0);   // Y moved 0.1 only
+    now[2].v = 0.0f;
+    CHECK(plat::PickMovedAxis(base, now, taken) == 0x32);
+    // line for GitHub: gen_known_controllers.py's GUID form and DirectInput axis numbers
+    int cells[PAD_CELLS];
+    for (int i = 0; i < PAD_CELLS; i++) cells[i] = -1;
+    cells[0] = 1; cells[1] = 2; cells[10] = 9;   // A = b1, B = b2, START = b9; no d-pad buttons: the hat
+    HidAxisMapEntry ax[2];
+    ax[0].usage = 0x30; ax[0].field = &ButtonsReport::x;
+    ax[1].usage = 0x35; ax[1].field = &ButtonsReport::rz;   // Rz, 4th present axis (X Y Z Rz) = a3
+    std::vector<uint16_t> pres; pres.push_back(0x35); pres.push_back(0x30); pres.push_back(0x31); pres.push_back(0x32);
+    const std::string line = plat::SdlMappingLine(0x2563, 0x0575, "PS3, Controller", cells, ax, 2, pres);
+    CHECK(line == "03000000632500007505000000000000,PS3  Controller,leftx:a0,righty:a3,a:b1,b:b2,start:b9,"
+                  "dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,platform:Windows,");
+}
+
 static void TestRecentToml() {
     const std::string t =
         "[0]\nlast_run_time = 1795433804\npath = 'D:\\xbox\\ISO\\Metro 2033 (extrait)\\Default.xex'\ntitle_name = 'Metro 2033'\n\n"
@@ -637,6 +903,135 @@ static void TestRecentToml() {
     }
     CHECK(ParseRecentToml("garbage = = \n[[[").empty());
     CHECK(ParseRecentToml("").empty());
+}
+
+// Games page: the game folders' files (an .iso by its file name, an extracted game by its folder).
+// STFS package header as the console writes it: magic, content type (0x344), Title ID (0x360),
+// display name UTF-16BE (0x411).
+static std::vector<uint8_t> FakeStfs(const char* magic, uint32_t type, uint32_t tid, const char* name) {
+    std::vector<uint8_t> h(0x2000, 0);
+    memcpy(h.data(), magic, 4);
+    PutBe32(&h[0x344], type);
+    PutBe32(&h[0x360], tid);
+    for (size_t i = 0; name[i]; i++) h[0x411 + i * 2 + 1] = (uint8_t)name[i];
+    return h;
+}
+
+static void TestStfsGame() {
+    uint32_t tid = 0; std::string name;
+    std::vector<uint8_t> god = FakeStfs("LIVE", 0x7000, 0x4D5307E6, "Gears of War 2");
+    CHECK(StfsGameInfo(god.data(), god.size(), &tid, &name) && tid == 0x4D5307E6 && name == "Gears of War 2");
+    std::vector<uint8_t> xbla = FakeStfs("PIRS", 0xD0000, 0x584109EB, "Limbo");
+    CHECK(StfsGameInfo(xbla.data(), xbla.size(), &tid, &name) && tid == 0x584109EB && name == "Limbo");
+    std::vector<uint8_t> con = FakeStfs("CON ", 0x7000, 0x41560914, "");
+    CHECK(StfsGameInfo(con.data(), con.size(), &tid, &name) && tid == 0x41560914 && name.empty());
+    std::vector<uint8_t> save = FakeStfs("CON ", 0x1, 0x41560914, "Save");    // a saved game: not a game
+    CHECK(!StfsGameInfo(save.data(), save.size(), &tid, &name));
+    CHECK(!StfsGameInfo(god.data(), 0x400, &tid, &name));                  // cut short
+    std::vector<uint8_t> junk = god; memcpy(junk.data(), "XEX2", 4);
+    CHECK(!StfsGameInfo(junk.data(), junk.size(), &tid, &name));
+}
+
+static void TestMouseToStick() {
+    EffectiveMouseSettings e = {};
+    e.mouseSensitivity = 10000;
+    MouseStickState s;
+    MouseStickReset(&s);
+    int32_t x = 0, y = 0;
+    MouseToStick(e, &s, 10, 4, 1000, &x, &y);
+    CHECK(x == 12500 && y == -5000);                   // counts * sensitivity / 8; mouse down = stick down
+    MouseToStick(e, &s, 100, 0, 1016, &x, &y);
+    CHECK(x == 32767 && s.carryX == 125000 - 32767);   // past the edge: kept for the next reads
+    MouseToStick(e, &s, 0, 0, 1032, &x, &y);
+    CHECK(x == 32767);                                 // the carry turns on after the hand stops
+    e.invertMouseY = true;
+    MouseStickReset(&s);
+    MouseToStick(e, &s, 0, 4, 1000, &x, &y);
+    CHECK(y == 5000);
+    e = EffectiveMouseSettings();
+    e.deadzone = 3000;
+    MouseStickReset(&s);
+    MouseToStick(e, &s, 1, 0, 1000, &x, &y);           // default sensitivity 10000: 1250, under the dead zone
+    CHECK(x == 0);
+    // GIMX: the console's GimxMouseToStick, dt from the calls
+    e = EffectiveMouseSettings();
+    e.gimxOn = true; e.gimxDeadZone = 0.0f; e.gimxMultX = e.gimxMultY = 1.0f; e.gimxExponent = 1.0f; e.gimxBuffer = 1;
+    MouseStickReset(&s);
+    MouseToStick(e, &s, 10, 0, 5000, &x, &y);          // first call: 16 ms
+    GimxState g; GimxReset(&g);
+    int32_t gx = 0, gy = 0;
+    GimxMouseToStick(e, &g, 10, 0, 16, &gx, &gy);
+    CHECK(x == gx && y == gy && x > 0);
+}
+
+static void TestXeniaFps() {
+    float f = 0.0f;
+    // Xenia Canary's title with a game (EmulatorWindow::UpdateTitle), with and without a speed note
+    CHECK(XeniaGameInTitle("xenia-canary (canary_experimental@a1b2c3) | [41560914 v1.0.0.12] Call of Duty <Vulkan> | 59.94 FPS", &f) && f > 59.93f && f < 59.95f);
+    CHECK(XeniaGameInTitle("xenia-canary | [4D5307E6] Halo 3 <D3D12> | 30.00 FPS (@2.00x)", &f) && f > 29.99f && f < 30.01f);
+    // HB's build of 2026-09-22: a game but no FPS in the title
+    CHECK(XeniaGameInTitle("Xenia-canary (canary_experimental@c9c8e483b on Sep 22 2026) | [54510842 v0.0.0.1] Metro 2033 <Direct3D 12 - RTV/DSV - XAudio2>", &f) && f < 0.0f);
+    CHECK(!XeniaGameInTitle("xenia-canary (canary_experimental@a1b2c3) <Vulkan>", &f));   // no game
+    CHECK(!XeniaGameInTitle("Xenia Camera Finder", &f));
+}
+
+static void TestCoverFrontUrl() {
+    // XboxUnity's answer: the official cover wins over an earlier fan one, and http becomes https
+    const std::string json = "[{\"titleid\":\"4D5307E6\",\"official\":false,\"front\":\"http:\\/\\/assets.xboxunity.net\\/api\\/boxartfront\\/1298\"},"
+                             "{\"titleid\":\"4D5307E6\",\"official\":true,\"front\":\"http:\\/\\/assets.xboxunity.net\\/api\\/boxartfront\\/225\"}]";
+    const std::vector<std::string> urls = CoverFrontUrls(json);
+    CHECK(urls.size() == 2 && urls[0] == "https://assets.xboxunity.net/api/boxartfront/225" && urls[1] == "https://assets.xboxunity.net/api/boxartfront/1298");
+    CHECK(CoverFrontUrls("[{\"official\":false,\"front\":\"http://a/1\"},{\"front\":\"\"}]") == std::vector<std::string>(1, "https://a/1"));
+    CHECK(CoverFrontUrls("[]").empty());
+    CHECK(CoverFrontUrls("not json").empty());
+}
+
+static void TestScanGameFolder() {
+    CHECK(GameNameFromPath("D:\\Games\\Halo 3 (USA).iso") == "Halo 3 (USA)");
+    CHECK(GameNameFromPath("D:\\Games\\Metro 2033\\Default.xex") == "Metro 2033");
+    CHECK(GameNameFromPath("D:\\Games\\Crackdown.xex") == "Crackdown");
+    const std::string root = TempPath("x360remap_scan_test2\\");
+    CreateDirectoryA(root.c_str(), nullptr);
+    CreateDirectoryA((root + "Metro").c_str(), nullptr);
+    CreateDirectoryA((root + "Metro\\deep").c_str(), nullptr);
+    CreateDirectoryA((root + "Metro\\deep\\deeper").c_str(), nullptr);
+    WriteBytes(root + "Halo (USA).iso", std::vector<uint8_t>(64, 0));
+    WriteBytes(root + "Metro\\default.xex", FakeXex(0x4D5307E6));
+    WriteBytes(root + "readme.txt", std::vector<uint8_t>(4, 'x'));
+    CreateDirectoryA((root + "Metro\\deep\\deeper\\deepest").c_str(), nullptr);
+    WriteBytes(root + "Metro\\deep\\deeper\\deepest\\inside.iso", std::vector<uint8_t>(64, 0));   // inside an extracted game: skipped
+    WriteBytes(root + "Metro\\launcher.xex", FakeXex(0x4D5307E6));   // a second .xex of the same game: skipped
+    // a console Content tree 5 levels down: <game>\\Content\\0000000000000000\\<Title ID>\\000D0000\\<header>
+    CreateDirectoryA((root + "CM").c_str(), nullptr);
+    CreateDirectoryA((root + "CM\\Content").c_str(), nullptr);
+    CreateDirectoryA((root + "CM\\Content\\0000000000000000").c_str(), nullptr);
+    CreateDirectoryA((root + "CM\\Content\\0000000000000000\\58410B83").c_str(), nullptr);
+    CreateDirectoryA((root + "CM\\Content\\0000000000000000\\58410B83\\000D0000").c_str(), nullptr);
+    WriteBytes(root + "CM\\Content\\0000000000000000\\58410B83\\000D0000\\FC667D58", FakeStfs("LIVE", 0xD0000, 0x58410B83, "Charlie Murder"));
+    // Games on Demand: <game>/<Title ID>/00007000/<header> and its .data folder (3 levels down)
+    CreateDirectoryA((root + "GoW2").c_str(), nullptr);
+    CreateDirectoryA((root + "GoW2\\4D5307E6").c_str(), nullptr);
+    CreateDirectoryA((root + "GoW2\\4D5307E6\\00007000").c_str(), nullptr);
+    CreateDirectoryA((root + "GoW2\\4D5307E6\\00007000\\ABCDEF0123.data").c_str(), nullptr);
+    WriteBytes(root + "GoW2\\4D5307E6\\00007000\\ABCDEF0123", FakeStfs("LIVE", 0x7000, 0x4D5307E6, "Gears of War 2"));
+    WriteBytes(root + "GoW2\\4D5307E6\\00007000\\ABCDEF0123.data\\Data0000", FakeStfs("LIVE", 0x7000, 1, "not a header"));
+    // Xbox Live Arcade, and a saved game that must not show
+    CreateDirectoryA((root + "584109EB").c_str(), nullptr);
+    CreateDirectoryA((root + "584109EB\\000D0000").c_str(), nullptr);
+    WriteBytes(root + "584109EB\\000D0000\\LIMBO0001", FakeStfs("PIRS", 0xD0000, 0x584109EB, "Limbo"));
+    WriteBytes(root + "584109EB\\000D0000\\SAVE0001", FakeStfs("CON ", 0x1, 0x584109EB, "Save"));
+    std::vector<XeniaGame> g = ScanGameFolder(root.substr(0, root.size() - 1));
+    std::sort(g.begin(), g.end(), [](const XeniaGame& a, const XeniaGame& b) { return a.name < b.name; });
+    CHECK(g.size() == 5);
+    if (g.size() == 5) {
+        CHECK(g[0].name == "Charlie Murder" && g[0].titleId == 0x58410B83);
+        CHECK(g[1].name == "Gears of War 2" && g[1].titleId == 0x4D5307E6 && g[1].path == root + "GoW2\\4D5307E6\\00007000\\ABCDEF0123");
+        CHECK(g[2].name == "Halo (USA)" && g[2].titleId == 0 && g[2].path == root + "Halo (USA).iso");
+        CHECK(g[3].name == "Limbo" && g[3].titleId == 0x584109EB);
+        CHECK(g[4].name == "Metro" && g[4].titleId == 0x4D5307E6 && g[4].path == root + "Metro\\default.xex");
+    }
+    CHECK(TitleIdFromFile(root + "584109EB\\000D0000\\LIMBO0001") == 0x584109EB);   // Xenia's recent list can hold one
+    CHECK(ScanGameFolder(root + "missing").empty());
 }
 
 static void TestTitleIdXex() {
@@ -782,6 +1177,10 @@ static void TestStudioFlow() {
     // The console install wizard opens on its own only on a console path without an address.
     CHECK(StudioAutoWizard(1, true) && StudioAutoWizard(3, true));
     CHECK(!StudioAutoWizard(2, true) && !StudioAutoWizard(0, true) && !StudioAutoWizard(1, false));
+    // Sharing camera lines: asked once, after the welcome page, never in test runs.
+    CHECK(StudioAskShare(0, false, false));
+    CHECK(!StudioAskShare(1, false, false) && !StudioAskShare(2, false, false));
+    CHECK(!StudioAskShare(0, true, false) && !StudioAskShare(0, false, true));
 }
 
 // The user's profile for the X360Remap pad next to Xenia (pad_profile_win.cpp).
@@ -829,6 +1228,11 @@ int main(int argc, char** argv) {
     TestPadInstall();
     TestRecentToml();
     TestTitleIdXex();
+    TestStfsGame();
+    TestMouseToStick();
+    TestScanGameFolder();
+    TestCoverFrontUrl();
+    TestXeniaFps();
     TestTitleIdIso();
     TestXeniaKind();
     TestXeniaCommandLine();
@@ -836,7 +1240,23 @@ int main(int argc, char** argv) {
     TestSettingsRoundTrip();
     TestRemoteGuards();
     TestLaunchIniFix();
+    TestPadEntryFromPc();
+    CHECK(CheckStringTableIntegrity() == -1);   // every translation at its own id (2026-12-12: a swap showed the wrong text)
     TestReleaseParse();
+    TestSharedLineKeyIgnoresName();
+    TestParseSharedAnswer();
+    TestParseSharedAnswerGarbage();
+    TestSharedPostBody();
+    TestInstallSkipsExistingBuild();
+    TestXeniaFindsFromLog();
+    TestMigrateXeniaFinds();
+    TestMigrateXeniaFindsIdempotent();
+    TestSharedStateRoundTrip();
+    TestSharedStateNoResend();
+    TestSharedCacheRoundTrip();
+    TestSharedRowFor();
+    TestSharedOwnLinesSkipsXenia();
+    TestSharedKept();
     TestExtractZip();
     {   // device paths Windows gives for USB and Bluetooth HID devices
         uint16_t v = 0, p = 0;

@@ -93,6 +93,8 @@ enum NotifyStrId {
 	STR_REMAP_ACTIVE,                // "X360Remap active: keyboard and mouse are player 1"
 	STR_PLAYERS_MERGED,              // "Players: merged - controller + keyboard/mouse = one player (Scroll Lock)"
 	STR_PLAYERS_SEPARATE,            // "Players: separate - controller and keyboard/mouse are two players (Scroll Lock)"
+	STR_PLAYERS_PAD_FIRST,           // "Players swapped: controller = player 1, keyboard/mouse = player 2 (Win+Shift+S)"
+	STR_PLAYERS_KBM_FIRST,           // "Players: keyboard/mouse = player 1, controller = player 2 (Win+Shift+S)"
 	STR_LEARN_BOX_TITLE,
 	STR_LEARN_BOX_START,
 	STR_LEARN_BOX_TEST_H_FMT,
@@ -118,6 +120,9 @@ enum NotifyStrId {
 	STR_LEARN_SAVED_V,
 	STR_LEARN_BOX_NO_H,
 	STR_LEARN_AUTO_CHECK,
+	STR_KBM_SECOND_SET,              // second keyboard / mouse plugged: how to make it another player (2026-12-04)
+	STR_KBM_NEW_PLAYER,              // the gesture made it a player of its own
+	STR_KBM_JOINED,                  // the gesture put it back with the other keyboard / mouse
 
 	STR_NOTIFY_COUNT
 };

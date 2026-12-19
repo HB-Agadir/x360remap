@@ -13,3 +13,6 @@ bool StudioShowWelcome(int destination);
 bool StudioListPcDevice(int destination, int answer);
 // The console install wizard opens on its own only on a console path that has no address yet.
 bool StudioAutoWizard(int destination, bool noConsoleAddress);
+// "Share the camera lines you find?" (settings.ini share_lines: 0 not asked, 1 yes, 2 no): once,
+// after the welcome page. offline = tests and screenshots, which never send anything.
+bool StudioAskShare(int shareLines, bool welcomeShown, bool offline);

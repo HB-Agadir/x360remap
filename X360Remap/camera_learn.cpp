@@ -79,6 +79,7 @@ size_t CamCollect(const float* before, const float* after, size_t words, uint32_
 		c.hits = 1;
 		c.persistent = 0;
 		c.followers = 0;
+		c.springs = 0;
 		c.minSeen = a < b ? a : b;
 		c.maxSeen = a < b ? b : a;
 	}
@@ -151,6 +152,17 @@ size_t CamFilterKeeps(CamCandidate* c, size_t n, const float* pushed, const floa
 	return kept;
 }
 
+size_t CamMarkKeeps(CamCandidate* c, size_t n, const float* pushed, const float* settled, int expect,
+                    const CamLearnLimits& lim) {
+	size_t passed = 0;
+	for (size_t i = 0; i < n; i++) {
+		CamCandidate one = c[i];
+		if (CamFilterKeeps(&one, 1, &pushed[i], &settled[i], expect, lim) == 1) { c[i] = one; passed++; }
+		else c[i].springs = 1;
+	}
+	return passed;
+}
+
 bool CamPersistent(float written, float readBack, float firstDelta) {
 	const float d = AbsF(CamAngleDelta(written, readBack));
 	return d <= 0.01f * AbsF(firstDelta) + 0.0001f;
@@ -174,6 +186,7 @@ static float RankDistance(const CamCandidate& c, float median) {
 }
 
 static bool RankBefore(const CamCandidate& a, const CamCandidate& b, float median) {
+	if (a.springs != b.springs) return a.springs < b.springs;   // went back by itself: last
 	if (a.followers != b.followers) return a.followers > b.followers;
 	if (a.persistent != b.persistent) return a.persistent > b.persistent;
 	if (a.hits != b.hits) return a.hits > b.hits;

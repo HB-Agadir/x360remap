@@ -65,8 +65,16 @@ SafeWriteOutcome WriteLaunchIni(FtpClient& ftp, const std::string& iniFtpPath, c
 // uses (Aurora 0.7b.2, script permission "sql"); Aurora keeps its databases
 // locked while it runs, so only Aurora itself may change them.
 extern const char* const kAuroraScriptPath;   // "/Game/User/Scripts/Utility/X360Remap Setup/Main.lua"
-std::string AuroraSetupScript();
-bool InstallAuroraScript(FtpClient& ftp, std::string& err);
+std::string AuroraSetupScript(const std::string& deviceName = "Hdd1");   // Aurora device the Studio folder is on
+bool InstallAuroraScript(FtpClient& ftp, const std::string& studioDir, std::string& err);
+// The Studio's cover in Aurora: `asset` (windows/assets/studio_cover.asset) replaces
+// Data/GameData/<item>/GC<title>.asset of every X360RemapStudio item, the old one kept as .bak.
+// Aurora's database is only read. Returns how many items got it, 0 if the Studio is not in
+// Aurora yet, -1 on error (see err).
+int InstallStudioCover(FtpClient& ftp, const std::string& asset, std::string& err);
+// DashLaunch path of the plugin for the Studio's drive: "Hdd:\\X360Remap.xex" or "Usb:\\X360Remap.xex".
+std::string PluginDashPath(const std::string& studioDir);
+std::string AuroraDeviceName(const std::string& studioDir);   // "/Usb0/X360RemapStudio/" -> "Usb0"
 
 // Every settings file of the Studio folder (not the .xex, not .new / .bak).
 bool DownloadStudioSettings(FtpClient& ftp, const std::string& studioDir,

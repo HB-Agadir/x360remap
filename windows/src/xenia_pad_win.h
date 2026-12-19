@@ -19,6 +19,7 @@ bool PadNeedsConsent(PadState s);
 // is never overwritten). false + err when the folder is missing or the file is in use.
 bool PadInstallBytes(const std::string& xeniaDir, const std::string& ours, std::string& err);
 
+bool ResourceBytes(const wchar_t* name, std::string& out);   // an RCDATA file embedded in the exe
 bool PadOurBytes(std::string& out);                        // the DLL inside this exe
 PadState PadStateIn(const std::string& xeniaDir);
 bool PadInstall(const std::string& xeniaDir, std::string& err);

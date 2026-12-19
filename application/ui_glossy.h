@@ -23,6 +23,10 @@
 // tex : tableau de GA_COUNT entrees (voir glossy_assets.h), indexe par
 // GlossyAssetId. Doit rester valide tant qu'il n'est pas remplace.
 void UiGlossySetTextures(const UiSkinTex* tex);
+// One loaded glossy image, for pages drawn elsewhere (Windows "How it works"): false when absent.
+bool UiGlossyTexture(int id, ImTextureID* tex, int* texW, int* texH, int* pad);
+// Console line art for the USB port assistant (console_art.h order), 0 = drawn diagrams.
+void UiGlossySetConsoleArt(const UiSkinTex* tex);
 
 // true si TOUTES les textures sont presentes - sinon on garde l'ancienne page
 // plutot que d'afficher une page a trous.
@@ -34,7 +38,9 @@ bool UiGlossyReady();
 void DrawUiGlossyMapping(UiMappingModel& m, int& activeTab, float screenW, float screenH);
 void UiGlossyHeader(int& activeTab, float screenW);   // header + tabs only
 void UiGlossySetExternalTabs(bool on);   // Windows: no tab bar in the header, the app draws its own
-void UiGlossySetExtraTab(const char* label);   // Windows: a sixth tab (Direct aim) after the five shared ones
+void UiGlossySetExtraTab(const char* label);
+void UiGlossySetFirstTabLabel(const char* label);   // Windows: "Remap" instead of "Keyboard & mouse"
+void UiGlossySetGamesTabLabel(const char* label);   // Windows: "Games" instead of "Game profiles"   // Windows: a sixth tab (Direct aim) after the five shared ones
 
 
 // Previsualisation uniquement : ouvre le menu des peripheriques (0 = claviers,
@@ -104,11 +110,11 @@ struct GlossyGame {
     bool         hasProfile;
 };
 
+const int GLOSSY_GAMES_NEAR = 21;   // games around the centre of the row (10 on each side)
 struct GlossyGamesModel {
     const GlossyGame* games;  int gameCount;
     int   selected;           // index dans games[], -1 = aucun (modifie par la page)
     int   filter;             // 0 = tous, 1 = avec profil (modifie par la page)
-    int   scrollRow;          // premiere rangee affichee (modifie par la page)
     const char* mouseName;    // les profils appartiennent a cette souris
     bool  auroraFound;
     ImTextureID bigCover;  int bigW, bigH;   // pochette du jeu selectionne
@@ -135,12 +141,26 @@ struct GlossyGamesModel {
     bool        reqDeleteCam;     // "Supprimer la camera apprise" confirme
     double      savedAt;          // heure du dernier enregistrement (retour visuel), -1 = aucun
     bool        savedOk;
-    GlossyGamesModel() : games(0), gameCount(0), selected(-1), filter(0), scrollRow(0), mouseName(0),
+    bool        panelOnly;        // Windows Games page: header and the selected game panel only
+    bool        noHeader;         // Windows Games page: the panel alone, drawn over the page
+    bool        noCover;          // the cover is drawn large beside the panel (both Studios)
+    // Console games row and game sheet (1.4.3)
+    unsigned int bigTid;          // game of bigCover
+    int   visible[GLOSSY_GAMES_NEAR]; int visibleCount;   // out: games around the centre, nearest first
+    int   focusGame;              // out: game at the centre, -1 = none
+    bool  settled;                // out: the row stands still on it: its large cover and state can be read
+    bool  reqClose;               // out: back to the row
+    unsigned int infoTid;         // game of aimState and macroCount
+    int   aimState;               // 0 none, 1 learned (horizontal), 2 learned (both axes), 3 built in
+    int   macroCount;             // pad macros of this game
+    const char* keyButton[8]; const char* keyName[8]; int keyCount;   // selected keyboard
+    GlossyGamesModel() : games(0), gameCount(0), selected(-1), filter(0), mouseName(0),
         auroraFound(false), bigCover(0), bigW(0), bigH(0), sensitivity(0), deadzone(0), invertY(0), antiDeadzone(0), stickLayout(0), antiDeadzoneY(0), smoothing(0),
         curveType(0), curveExp(0), gimxMode(0), gimxDz(0), gimxMultX(0), gimxMultY(0), gimxExp(0),
         gimxFilter(0), gimxBuffer(0), firstVisible(0), lastVisible(-1), reqSave(false), reqDelete(false),
         reqSelect(false), nameEditing(false), nameBuf(0), reqEditName(false), reqSaveExplicit(false),
-        reqDeleteAll(false), camState(0), reqDeleteCam(false), savedAt(-1.0), savedOk(false) {}
+        reqDeleteAll(false), camState(0), reqDeleteCam(false), savedAt(-1.0), savedOk(false), panelOnly(false), noHeader(false), noCover(false),
+        bigTid(0), visibleCount(0), focusGame(-1), settled(false), reqClose(false), infoTid(0), aimState(0), macroCount(0), keyCount(0) {}
 };
 void DrawUiGlossyGames(GlossyGamesModel& gm, int& activeTab, float screenW, float screenH);
 
@@ -150,6 +170,39 @@ void DrawUiGlossyGames(GlossyGamesModel& gm, int& activeTab, float screenW, floa
 // ============================================================================
 void DrawUiGlossyHowTo(int& activeTab, float screenW, float screenH);
 void UiGlossyHowToTopic(int topic);
+// USB port assistant (2026-12-03, HB): Troubleshooting > Map your USB ports.
+bool UiGlossyTakePortMapRequest();
+// Guided like the wizard: front right, front left, then the rear ports one by one.
+struct GlossyPortWizard {
+    int family;                 // 0 unknown (the page asks), 1 Fat, 2 Slim, 3 E
+    char board[16], smc[24];    // "Corona", "0x62 v2.5"
+    unsigned kernel;
+    bool pluginAlive;
+    int stepCount, step;        // steps: 0 front right, 1 front left, 2.. rear; step == stepCount: summary
+    int state[5];               // 0 to do, 1 done, 2 skipped, 3 in use (stick, drive)
+    char port[5][8];            // "3:1" once found
+    int sameAs;                 // >= 0: the last plug landed on that step's port (message shown)
+    bool replugHint;
+};
+// 0 nothing, 1 in use, 2 skip, 3 start again, 4 cancel, 5 save and send, 6 save only, 11-13 model chosen (Fat, Slim, E)
+int DrawUiGlossyPortWizard(GlossyPortWizard& wz, float screenW, float screenH);
+// New USB port: one discreet line over the info bar. 0 nothing, 1 map them, 2 later. While it
+// shows, call UiGlossySetToast(true) before the page so clicks under it are blocked.
+int DrawUiGlossyPortToast(const char* text, float screenW, float screenH);
+void UiGlossySetToast(bool on);
+// Health Check (2026-12-06, HB): Troubleshooting shows the setup's state and sends the report
+// with the player's "what happened" choices. main.cpp fills it while the topic is shown.
+struct GlossyHealth {
+    bool plugin, sameVer, xbdm, net;
+    char pluginVer[32];
+    int  portsSeen, portsTotal;   // portsTotal 0 = model unknown
+    int  lastSend;                // 0 nothing sent yet, 1 sent, 2 failed
+};
+void UiGlossySetHealth(const GlossyHealth& h);
+bool UiGlossyHealthShown();       // the Troubleshooting topic was drawn last frame
+unsigned UiGlossyReportChoices(); // PR_* bits of problem_report.h
+bool UiGlossyTakeDescribeRequest(); // the description field was clicked: open the Xbox keyboard
+void UiGlossySetDescription(const char* utf8);   // what the player typed, shown in the field
 bool UiGlossyTakeReportRequest();   // "Send a report" was pressed on How it works   // screenshots: open the How it works page on that topic (0-4)
 
 // Paged tutorial (Windows "How it works", 2026-11-18): two guides (console Studio /
@@ -282,7 +335,16 @@ struct GlossyPadModel {
     bool   showHelp;                 // the "?" page
     bool   showFirstTime;            // first-time screen of an original controller
     bool   reqFirstTimeSeen;         // closed: main.cpp writes pad_tutorial_seen.txt
+    // Windows Studio (2026-12-12): a USB controller plugged into the PC that the console has not
+    // written yet is set up from the PC; its entry is created on the first save.
+    bool   newFromPc;
+    const char* axisPrompt;          // guided stick capture: the step shown under the controller, 0 = none
+    const char* axisButton;          // its button label, 0 = no button
+    bool   reqAxisButton;            // button clicked
+    const char* shareButton;         // "Copy for GitHub" label next to the game selector, 0 = none
+    bool   reqShare;
     GlossyPadModel() : pads(0), padCount(0), sel(0), hasKeyboard(false), hasMouse(false), reqRefresh(false), pluginAlive(false),
+        newFromPc(false), axisPrompt(0), axisButton(0), reqAxisButton(false), shareButton(0), reqShare(false),
         appVersion(0), hasEntry(false), hasAxes(false), invertRY(false), deadzone(0), hasLive(false), liveMask(0),
         captureCell(-1), wizard(false), captureUntil(0.0), macroCount(0),
         editMacro(-1), editStep(0), stepScroll(0), macroScroll(0), capTrigger(false), recording(false), recBegan(false),

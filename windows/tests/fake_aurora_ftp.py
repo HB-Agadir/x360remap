@@ -18,6 +18,7 @@ Every command is printed, so a test can read what the client really did.
 import argparse
 import os
 import socket
+import sqlite3
 import sys
 import struct
 import threading
@@ -218,6 +219,22 @@ class Session(threading.Thread):
         return True
 
 
+def make_content_db(root):
+    """Aurora's content.db with the Studio in it twice (hard drive and USB stick), for the cover."""
+    db = os.path.join(root, 'Game', 'Data', 'Databases')
+    os.makedirs(db, exist_ok=True)
+    c = sqlite3.connect(os.path.join(db, 'content.db'))
+    c.execute('CREATE TABLE ContentItems ( Id\t\tINTEGER PRIMARY KEY AUTOINCREMENT, Directory TEXT COLLATE NOCASE, '
+              'Executable TEXT, TitleId INTEGER, TitleName TEXT)')
+    for i, d, t, n in ((5, '\\Games\\Halo', 0x4D5307E6, 'Halo 3'), (40, '\\Apps\\Other', 0, 'Other'),
+                       (41, '\\Games\\X360RemapStudioOld', 0, 'Old'),
+                       (227, '\\X360RemapStudio', 0, 'X360RemapStudio'), (300, '\\Apps\\x360remapstudio', 0, 'Studio')):
+        c.execute('INSERT INTO ContentItems VALUES (?,?,?,?,?)', (i, d, 'default.xex', t, n))
+        os.makedirs(os.path.join(root, 'Game', 'Data', 'GameData', '%08X_%08X' % (t, i)), exist_ok=True)
+    c.commit()
+    c.close()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("root")
@@ -230,6 +247,7 @@ def main():
     ap.add_argument("--xbdm-die-after", type=int, default=None)
     ap.add_argument("--xbdm-reboot", action="store_true")
     opts = ap.parse_args()
+    make_content_db(opts.root)
     opts.root = os.path.abspath(opts.root)
 
     server = socket.socket()

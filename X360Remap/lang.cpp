@@ -78,6 +78,8 @@ static const wchar_t* g_notifyStrings[LANG_COUNT][STR_NOTIFY_COUNT] = {
 		/* STR_REMAP_ACTIVE              */ L"X360Remap actif : clavier et souris sont le joueur 1",
 		/* STR_PLAYERS_MERGED            */ L"Joueurs : fusion - manette + clavier/souris = un seul joueur (Arret defil.)",
 		/* STR_PLAYERS_SEPARATE          */ L"Joueurs : separes - clavier/souris = joueur 1, manette = joueur 2 (Arret defil.)",
+		/* STR_PLAYERS_PAD_FIRST         */ L"Joueurs echanges : manette = joueur 1, clavier/souris = joueur 2 (Win+Maj+S)",
+		/* STR_PLAYERS_KBM_FIRST         */ L"Joueurs : clavier/souris = joueur 1, manette = joueur 2 (Win+Maj+S)",
 		/* STR_LEARN_BOX_TITLE            */ L"Recherche camera",
 		/* STR_LEARN_BOX_START            */ L"Placez-vous en jeu, personnage libre de bouger, hors de tout menu.\n\nApres Commencer, ne touchez a rien pendant environ 10 secondes : le plugin tourne la camera tout seul.",
 		/* STR_LEARN_BOX_TEST_H_FMT       */ L"Essai %d sur %d - horizontal.\n\nApres OK, bougez la souris de GAUCHE a DROITE pendant 5 secondes.",
@@ -103,6 +105,9 @@ static const wchar_t* g_notifyStrings[LANG_COUNT][STR_NOTIFY_COUNT] = {
 		/* STR_LEARN_SAVED_V              */ L"Visee verticale enregistree. Refaites F12 pour chercher l'horizontal",
 		/* STR_LEARN_BOX_NO_H             */ L"Horizontal non trouve.\n\nApres OK, ne touchez a rien : le plugin cherche quand meme le vertical.",
 		/* STR_LEARN_AUTO_CHECK           */ L"Recherche camera : verification a l'ecran, ne touchez a rien",
+		/* STR_KBM_SECOND_SET            */ L"Nouveau clavier/souris : clic gauche + droit maintenus 2 s (ou Win+Shift+P) pour en faire un autre joueur",
+		/* STR_KBM_NEW_PLAYER            */ L"Ce clavier/souris est maintenant un joueur a part",
+		/* STR_KBM_JOINED                */ L"Ce clavier/souris rejoint l'autre clavier/souris (un seul joueur)",
 	},
 	// LANG_EN
 	{
@@ -150,6 +155,8 @@ static const wchar_t* g_notifyStrings[LANG_COUNT][STR_NOTIFY_COUNT] = {
 		/* STR_REMAP_ACTIVE              */ L"X360Remap active: keyboard and mouse are player 1",
 		/* STR_PLAYERS_MERGED            */ L"Players: merged - controller + keyboard/mouse = one player (Scroll Lock)",
 		/* STR_PLAYERS_SEPARATE          */ L"Players: separate - keyboard/mouse = player 1, controller = player 2 (Scroll Lock)",
+		/* STR_PLAYERS_PAD_FIRST         */ L"Players swapped: controller = player 1, keyboard/mouse = player 2 (Win+Shift+S)",
+		/* STR_PLAYERS_KBM_FIRST         */ L"Players: keyboard/mouse = player 1, controller = player 2 (Win+Shift+S)",
 		/* STR_LEARN_BOX_TITLE            */ L"Camera search",
 		/* STR_LEARN_BOX_START            */ L"Get into gameplay, with your character free to move and no menu open.\n\nAfter Start, do not touch anything for about 10 seconds: the plugin turns the camera by itself.",
 		/* STR_LEARN_BOX_TEST_H_FMT       */ L"Try %d of %d - horizontal.\n\nAfter OK, move the mouse LEFT and RIGHT for 5 seconds.",
@@ -175,6 +182,9 @@ static const wchar_t* g_notifyStrings[LANG_COUNT][STR_NOTIFY_COUNT] = {
 		/* STR_LEARN_SAVED_V              */ L"Vertical aim saved. Press F12 again to look for the horizontal",
 		/* STR_LEARN_BOX_NO_H             */ L"Horizontal not found.\n\nAfter OK, do not touch anything: the plugin still looks for the vertical.",
 		/* STR_LEARN_AUTO_CHECK           */ L"Camera search: checking on screen, hands off",
+		/* STR_KBM_SECOND_SET            */ L"New keyboard/mouse: hold left + right click 2 s (or Win+Shift+P) to make it another player",
+		/* STR_KBM_NEW_PLAYER            */ L"This keyboard/mouse is now a player of its own",
+		/* STR_KBM_JOINED                */ L"This keyboard/mouse joins the other keyboard/mouse (one player)",
 	},
 	// LANG_PT_BR (2026-08-24) - ASCII pur volontairement, voir le commentaire
 	// dans lang.h : police systeme XNotifyUI non verifiee avec des accents.
@@ -223,6 +233,8 @@ static const wchar_t* g_notifyStrings[LANG_COUNT][STR_NOTIFY_COUNT] = {
 		/* STR_REMAP_ACTIVE              */ L"X360Remap ativo: teclado e mouse sao o jogador 1",
 		/* STR_PLAYERS_MERGED            */ L"Jogadores: unidos - controle + teclado/mouse = um jogador (Scroll Lock)",
 		/* STR_PLAYERS_SEPARATE          */ L"Jogadores: separados - teclado/mouse = jogador 1, controle = jogador 2 (Scroll Lock)",
+		/* STR_PLAYERS_PAD_FIRST         */ L"Jogadores trocados: controle = jogador 1, teclado/mouse = jogador 2 (Win+Shift+S)",
+		/* STR_PLAYERS_KBM_FIRST         */ L"Jogadores: teclado/mouse = jogador 1, controle = jogador 2 (Win+Shift+S)",
 		/* STR_LEARN_BOX_TITLE            */ L"Busca da camera",
 		/* STR_LEARN_BOX_START            */ L"Entre no jogo, com o personagem livre para se mover e sem menu aberto.\n\nDepois de Iniciar, nao toque em nada por cerca de 10 segundos: o plugin gira a camera sozinho.",
 		/* STR_LEARN_BOX_TEST_H_FMT       */ L"Teste %d de %d - horizontal.\n\nDepois de OK, mova o mouse para ESQUERDA e DIREITA por 5 segundos.",
@@ -248,6 +260,9 @@ static const wchar_t* g_notifyStrings[LANG_COUNT][STR_NOTIFY_COUNT] = {
 		/* STR_LEARN_SAVED_V              */ L"Mira vertical salva. Faca F12 de novo para procurar o horizontal",
 		/* STR_LEARN_BOX_NO_H             */ L"Horizontal nao encontrado.\n\nDepois de OK, nao toque em nada: o plugin procura o vertical mesmo assim.",
 		/* STR_LEARN_AUTO_CHECK           */ L"Busca da camera: verificacao na tela, nao toque em nada",
+		/* STR_KBM_SECOND_SET            */ L"Novo teclado/mouse: segure clique esquerdo + direito 2 s (ou Win+Shift+P) para ser outro jogador",
+		/* STR_KBM_NEW_PLAYER            */ L"Este teclado/mouse agora e um jogador separado",
+		/* STR_KBM_JOINED                */ L"Este teclado/mouse se junta ao outro teclado/mouse (um jogador)",
 	},
 	// LANG_ES (2026-09-13) - ASCII pur volontairement, meme prudence que le
 	// francais : ces chaines passent par XNotifyUI, dont le rendu des accents
@@ -300,6 +315,8 @@ static const wchar_t* g_notifyStrings[LANG_COUNT][STR_NOTIFY_COUNT] = {
 		/* STR_REMAP_ACTIVE              */ L"X360Remap activo: teclado y raton son el jugador 1",
 		/* STR_PLAYERS_MERGED            */ L"Jugadores: unidos - mando + teclado/raton = un jugador (Bloq Despl)",
 		/* STR_PLAYERS_SEPARATE          */ L"Jugadores: separados - teclado/raton = jugador 1, mando = jugador 2 (Bloq Despl)",
+		/* STR_PLAYERS_PAD_FIRST         */ L"Jugadores intercambiados: mando = jugador 1, teclado/raton = jugador 2 (Win+Mayus+S)",
+		/* STR_PLAYERS_KBM_FIRST         */ L"Jugadores: teclado/raton = jugador 1, mando = jugador 2 (Win+Mayus+S)",
 		/* STR_LEARN_BOX_TITLE            */ L"Busqueda de camara",
 		/* STR_LEARN_BOX_START            */ L"Entra en el juego, con el personaje libre para moverse y sin ningun menu abierto.\n\nDespues de Empezar, no toques nada durante unos 10 segundos: el plugin gira la camara solo.",
 		/* STR_LEARN_BOX_TEST_H_FMT       */ L"Prueba %d de %d - horizontal.\n\nDespues de OK, mueve el raton a IZQUIERDA y DERECHA durante 5 segundos.",
@@ -325,6 +342,9 @@ static const wchar_t* g_notifyStrings[LANG_COUNT][STR_NOTIFY_COUNT] = {
 		/* STR_LEARN_SAVED_V              */ L"Punteria vertical guardada. Pulsa F12 otra vez para buscar el horizontal",
 		/* STR_LEARN_BOX_NO_H             */ L"Horizontal no encontrado.\n\nDespues de OK, no toques nada: el plugin busca el vertical igualmente.",
 		/* STR_LEARN_AUTO_CHECK           */ L"Busqueda de camara: comprobando en pantalla, no toques nada",
+		/* STR_KBM_SECOND_SET            */ L"Nuevo teclado/raton: manten clic izquierdo + derecho 2 s (o Win+Shift+P) para hacerlo otro jugador",
+		/* STR_KBM_NEW_PLAYER            */ L"Este teclado/raton ahora es un jugador aparte",
+		/* STR_KBM_JOINED                */ L"Este teclado/raton se une al otro teclado/raton (un jugador)",
 	},
 };
 

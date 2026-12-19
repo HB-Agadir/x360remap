@@ -8,6 +8,7 @@
 // Header only, no console API: tested with g++ (tests/test_live_input.cpp).
 #include <stdint.h>
 #include <string.h>
+#include <string>
 
 struct LiveInputBlock {
     uint32_t magic1, magic2;      // 'X36R' 'LIVE'
@@ -15,9 +16,37 @@ struct LiveInputBlock {
     volatile int32_t seq;         // odd while being written
     volatile int32_t len;
     char json[768];
+    // Info part (2026-12-03, HB: a report came with an empty log because the Studio read the
+    // log in its own folder, not the plugin's). Set by the plugin from boot on.
+    char folder[96];              // working folder as an object path ("\Device\Mass0\" + X360RemapStudio), "" = unknown
+    char drive[16];               // the same as the plugin names it ("X360UI:")
+    const char* logTail;          // ring of the last log lines, in the plugin's memory
+    uint32_t logTailSize;
+    volatile uint32_t logTailPos; // bytes ever written into the ring
+    // USB ports (2026-12-03, port assistant): bit c * 8 + p. present = a device sits there,
+    // owned = a HID add (keyboard, mouse, dongle) claimed it. portsRead 0 = not read yet.
+    volatile uint32_t portsRead, portPresent, portOwned;
+    // Key queue (R4, 2026-12-07): every new key press, code | HID modifiers << 8.
+    uint32_t keyMagic;            // kKeyMagic, else an older plugin (its block ends above)
+    volatile int32_t keyCount;    // presses ever queued; entry i is keyRing[i & 31]
+    uint16_t keyRing[32];
 };
 
-static const uint32_t kLiveMagic1 = 0x58333652, kLiveMagic2 = 0x4C495645;
+static const uint32_t kLiveMagic1 = 0x58333652, kLiveMagic2 = 0x4C495645, kKeyMagic = 0x4B455951;
+
+// The presses queued since `last` (at most cap, the oldest dropped when more than 32 came in
+// between), last moved past them. -1 = this plugin has no key queue.
+inline int LiTakeKeys(const LiveInputBlock* b, uint32_t& last, uint16_t* out, int cap) {
+    if (!b || b->keyMagic != kKeyMagic) return -1;
+    const uint32_t count = (uint32_t)b->keyCount;
+#ifdef _XBOX
+    __lwsync();
+#endif
+    if (count - last > 32) last = count - 32;
+    int n = 0;
+    while (last != count && n < cap) out[n++] = b->keyRing[last++ & 31];
+    return n;
+}
 
 // Finds the block in [base, base + size). pageOk(p) says whether the 4 KB page
 // holding p can be read. The self check means a copy of the magic words
@@ -66,4 +95,18 @@ inline int LiCopy(const LiveInputBlock* b, char* out, int cap) {
         if (b->seq == s1) { out[n] = '\0'; return n; }
     }
     return 0;
+}
+
+// The log ring, oldest byte first (the first, maybe cut, line dropped once it wrapped).
+// No lock: a line being written while this copies may come out garbled.
+inline std::string LiCopyTail(const LiveInputBlock* b) {
+    std::string out;
+    if (!b || !b->logTail || b->logTailSize == 0 || b->logTailSize > (1u << 20)) return out;
+    const uint32_t pos = b->logTailPos, size = b->logTailSize;
+    if (pos <= size) return std::string(b->logTail, pos);
+    const uint32_t start = pos % size;
+    out.assign(b->logTail + start, size - start);
+    out.append(b->logTail, start);
+    const size_t nl = out.find('\n');
+    return nl == std::string::npos ? std::string() : out.substr(nl + 1);
 }

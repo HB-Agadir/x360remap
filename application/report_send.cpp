@@ -66,6 +66,16 @@ static bool Post(IN_ADDR ip, const std::string& report, std::string& why) {
     return ok;
 }
 
+bool NetLinkUp() {
+    XNetStartupParams xnsp = {};
+    xnsp.cfgSizeOfStruct = sizeof(xnsp);
+    xnsp.cfgFlags = XNET_STARTUP_BYPASS_SECURITY;
+    if (XNetStartup(&xnsp) != 0) return false;
+    const bool up = (XNetGetEthernetLinkStatus() & XNET_ETHERNET_LINK_ACTIVE) != 0;
+    XNetCleanup();
+    return up;
+}
+
 // shortcut: blocks the Studio up to ~20 s (DNS 5 s + 8 s timeouts); move to a thread if testers complain.
 bool SendProblemReport(const std::string& report, std::string& why) {
     XNetStartupParams xnsp = {};

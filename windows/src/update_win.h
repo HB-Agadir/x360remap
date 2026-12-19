@@ -2,6 +2,7 @@
 // New releases on GitHub (VISION.md 4: optional, off by default, nothing sent
 // but the request). Blocking calls: run them from the sync worker.
 #include <string>
+#include <vector>
 
 struct ReleaseInfo {
     long long   id;            // GitHub release id: "new" = an id not seen before
@@ -25,3 +26,7 @@ bool ParseNewestRelease(const std::string& json, bool includePreviews, ReleaseIn
 bool HttpGet(const std::string& url, std::string& body, std::string& err);
 // POST of a plain text body over HTTPS (problem report, 2026-12-01). true = HTTP 200.
 bool HttpPostText(const std::string& url, const std::string& body, std::string& err);
+
+// XboxUnity covers (2026-12-11, NetISO Manager's cover_urls): the front picture addresses from the answer of
+// https://xboxunity.net/api/Covers/<TITLEID>, official covers first, made https.
+std::vector<std::string> CoverFrontUrls(const std::string& json);

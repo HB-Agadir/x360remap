@@ -15,6 +15,7 @@
 #include "../../application/theme.h"
 #include "../../application/problem_report.h"
 #include "update_win.h"
+#include "ui_kit_win.h"
 
 #include "camfinder_win.h"
 #include "aim_page_win.h"
@@ -25,6 +26,7 @@
 #include "live_watch.h"
 #include "model_win.h"
 #include "platform_win.h"
+#include "shared_lines_job_win.h"
 #include "sync.h"
 #include "win_i18n.h"
 #include "../../X360Remap/mapping.h"
@@ -39,16 +41,19 @@ const ImVec4 kGreen = ImVec4(0.55f, 0.83f, 0.10f, 1.0f);
 const ImVec4 kRed   = ImVec4(0.94f, 0.54f, 0.50f, 1.0f);
 const ImVec4 kDim   = ImVec4(0.66f, 0.72f, 0.79f, 1.0f);
 
-bool g_openConnection = false, g_openMouseExtra = false, g_openGameAim = false;
+bool g_openConnection = false, g_openMouseExtra = false, g_openGameAim = false, g_openMenu = false;
 bool g_openLogs = false, g_openAdvanced = false, g_openShortcuts = false;
 bool g_openCamFinder = false;
+bool g_openShare = false;
 const char* g_camDemo = nullptr;    // --open=camfinder-<state>: screenshots
 uint32_t g_camTid = 0;              // game of the search when opened from the Direct aim page (0: Games page)
 std::string g_camName;
 
 void CenterNext(float w, float h) {
     const ImVec2 ds = ImGui::GetIO().DisplaySize;
-    ImGui::SetNextWindowPos(ImVec2(ds.x * 0.5f, ds.y * 0.5f), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowPos(ImVec2(ds.x * 0.5f, ds.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));   // Always: an auto-sized dialog has no size on its first frame
+    // A tall dialog (Advanced, Shortcuts) scrolls instead of running off the window.
+    ImGui::SetNextWindowSizeConstraints(ImVec2(0.0f, 0.0f), ImVec2(ds.x * 0.94f, ds.y * 0.92f));
     if (w > 0.0f) ImGui::SetNextWindowSize(ImVec2(w * g_k, h * g_k), ImGuiCond_Appearing);
 }
 
@@ -150,6 +155,17 @@ void DrawConnectionDialog() {
                                           "La carpeta debe terminar en X360RemapStudio: nunca se envía nada a otro sitio.",
                                           "A pasta deve terminar em X360RemapStudio: nada é enviado para outro lugar."));
     ImGui::Checkbox(L4("Se connecter au démarrage", "Connect at start", "Conectar al iniciar", "Conectar ao iniciar"), &s.autoConnect);
+    ImGui::Spacing();
+    ImGui::TextUnformatted(L4("Rapports de problème", "Problem reports", "Informes de problemas", "Relatórios de problemas"));
+    Hint(L4("Ajoutés à chaque rapport envoyé par la console. Avec ton compte GitHub, tu suis ton rapport et reçois la réponse.",
+            "Added to each report the console sends. With your GitHub login you follow your report and get the answer.",
+            "Se añaden a cada informe que envía la consola. Con tu usuario de GitHub sigues tu informe y recibes la respuesta.",
+            "Adicionados a cada relatório enviado pelo console. Com seu usuário do GitHub você acompanha o relatório e recebe a resposta."));
+    ImGui::SetNextItemWidth(fieldW);
+    ImGui::InputText(L4("Ton nom", "Your name", "Tu nombre", "Seu nome"), s.reportName, sizeof(s.reportName));
+    ImGui::SetNextItemWidth(fieldW);
+    ImGui::InputText(L4("Compte GitHub (facultatif)", "GitHub login (optional)", "Usuario de GitHub (opcional)", "Usuário do GitHub (opcional)"),
+                     s.reportGithub, sizeof(s.reportGithub));
     if (s.ftpPort <= 0 || s.ftpPort > 65535) s.ftpPort = 21;
     ImGui::Spacing();
 
@@ -314,7 +330,13 @@ void DrawGameAimDialog() {
         ImGui::Spacing();
         GameCameraInfo cams;
         GameCameras(tid, cams);
-        if (cams.learned.empty() && cams.builtin.empty())
+        if (!cams.xenia.empty()) {
+            ImGui::TextColored(kGreen, "%s (%d)", L4("Pour Xenia (ce PC)", "For Xenia (this PC)", "Para Xenia (este PC)", "Para o Xenia (este PC)"), (int)cams.xenia.size());
+            PushX360Font(g_fontSmall);
+            for (size_t i = 0; i < cams.xenia.size(); i++) ImGui::TextUnformatted(cams.xenia[i].c_str());
+            PopX360Font(g_fontSmall);
+        }
+        if (cams.learned.empty() && cams.builtin.empty() && cams.xenia.empty())
             ImGui::TextUnformatted(L4("Aucune : la souris pilote le stick droit, comme une manette.",
                                       "None: the mouse drives the right stick, like a controller.",
                                       "Ninguno: el ratón mueve el stick derecho, como un mando.",
@@ -322,8 +344,8 @@ void DrawGameAimDialog() {
         if (!cams.builtin.empty())
             ImGui::TextColored(kGreen, "%s (%d)", L4("Intégrée au plugin", "Built into the plugin", "Integrado en el plugin", "Integrada ao plugin"),
                                (int)cams.builtin.size());
-        if (!cams.learned.empty()) {
-            ImGui::TextColored(kGreen, "%s (%d)", L4("Apprise", "Learned", "Aprendido", "Aprendida"), (int)cams.learned.size());
+        if (!cams.learned.empty() || !cams.xenia.empty()) {
+            ImGui::TextColored(kGreen, "%s (%d)", L4("Apprise (console)", "Learned (console)", "Aprendido (consola)", "Aprendida (console)"), (int)cams.learned.size());
             PushX360Font(g_fontSmall);
             for (size_t i = 0; i < cams.learned.size(); i++) ImGui::TextUnformatted(cams.learned[i].c_str());
             PopX360Font(g_fontSmall);
@@ -351,8 +373,8 @@ void DrawGameAimDialog() {
                                  "Ninguna cámara encontrada para este juego en este PC", "Nenhuma câmera encontrada para este jogo neste PC"));
         else {
             s_error.clear();
-            plat::Toast("%d %s", n, L4("ligne(s) importée(s) - « Envoyer » pour la console", "line(s) imported - \"Send\" for the console",
-                                       "línea(s) importada(s) - «Enviar» para la consola", "linha(s) importada(s) - \"Enviar\" para o console"));
+            plat::Toast("%d %s", n, L4("ligne(s) importée(s) pour Xenia", "line(s) imported for Xenia",
+                                       "línea(s) importada(s) para Xenia", "linha(s) importada(s) para o Xenia"));
         }
     }
     ImGui::TextUnformatted(L4("Ou coller une ligne (Xenia Camera Finder)", "Or paste a line (Xenia Camera Finder)",
@@ -368,14 +390,14 @@ void DrawGameAimDialog() {
     ImGui::SameLine();
     if (ImGui::Button(L4("Importer", "Import", "Importar", "Importar")) && s_paste[0]) {
         std::string err;
-        const int n = ImportCameraLines(s_paste, 0, err);
+        const int n = ImportCameraLines(s_paste, 0, err, SHARED_XENIA);   // a Xenia Camera Finder line
         if (!err.empty()) s_error = err;
         else if (n == 0) s_error = "-";
         else {
             s_error.clear();
             s_paste[0] = 0;
-            plat::Toast("%d %s", n, L4("ligne(s) importée(s) - « Envoyer » pour la console", "line(s) imported - \"Send\" for the console",
-                                       "línea(s) importada(s) - «Enviar» para la consola", "linha(s) importada(s) - \"Enviar\" para o console"));
+            plat::Toast("%d %s", n, L4("ligne(s) importée(s) pour Xenia", "line(s) imported for Xenia",
+                                       "línea(s) importada(s) para Xenia", "linha(s) importada(s) para o Xenia"));
         }
     }
     if (!s_error.empty()) {
@@ -708,7 +730,10 @@ void DrawLogsDialog() {
             const std::string report = BuildWindowsReport();
             const bool ok = HttpPostText("https://x360remap-reports.x360remap.workers.dev/report", report, err);
             plat::Log("Problem report %s (%u bytes) %s", ok ? "sent" : "NOT sent", (unsigned)report.size(), err.c_str());
-            if (ok) plat::Toast("%s", L4("Rapport envoyé, merci !", "Report sent, thank you!", "Informe enviado, ¡gracias!", "Relatório enviado, obrigado!"));
+            if (ok) plat::Toast("%s", L4("Merci ! Chaque rapport est lu et sert à corriger les prochaines versions. Pour essayer une version de test sans attendre, ouvre un ticket sur github.com/HB-Agadir/x360remap.",
+                                         "Thank you! Every report is read and helps fix the next versions. To try a test version without waiting, open an issue on github.com/HB-Agadir/x360remap.",
+                                         "¡Gracias! Cada informe se lee y ayuda a corregir las próximas versiones. Para probar una versión de prueba sin esperar, abre un issue en github.com/HB-Agadir/x360remap.",
+                                         "Obrigado! Cada relatório é lido e ajuda a corrigir as próximas versões. Para testar uma versão de teste sem esperar, abra um issue em github.com/HB-Agadir/x360remap."));
             else plat::Toast("%s %s", L4("Envoi impossible :", "Could not send:", "No se pudo enviar:", "Não foi possível enviar:"), err.c_str());
             s_reportAsk = false;
         }
@@ -722,7 +747,7 @@ void DrawLogsDialog() {
     if (ImGui::Button(L4("Enregistrer un zip à envoyer", "Save a zip to send", "Guardar un zip para enviar", "Salvar um zip para enviar"))) {
         std::string path;
         if (plat::SaveFileDialog(g_hwnd, L"Zip\0*.zip\0\0", L"X360Remap_logs.zip", L"zip", path)) {
-            const char* extra[] = { "X360Remap_switches.txt", "known_devices.txt", "known_titles.txt", "X360Remap.json", "camera_addresses.txt" };
+            const char* extra[] = { "X360Remap_switches.txt", "known_devices.txt", "known_titles.txt", "X360Remap.json", "camera_addresses.txt", "xenia_camera_lines.txt" };
             std::vector<std::pair<std::string, std::string> > files;
             std::string data;
             for (int i = 0; i < 4; i++)
@@ -827,6 +852,11 @@ void DrawAdvancedDialog() {
 // ============================================================================
 bool g_openInstall = false;
 
+void CopyRemoteDir(WinSettings& ws, const char* dir) {
+    strncpy(ws.remoteDir, dir, sizeof(ws.remoteDir) - 1);
+    ws.remoteDir[sizeof(ws.remoteDir) - 1] = 0;
+}
+
 void DrawInstallDialog() {
     static std::string s_plugin, s_studio, s_zipName;   // files picked, waiting for the yes
     static bool s_autoCheck = false;
@@ -850,6 +880,28 @@ void DrawInstallDialog() {
     PushX360Font(g_fontTitle);
     ImGui::TextUnformatted(L4("Installation et réparation", "Install & repair", "Instalación y reparación", "Instalação e reparo"));
     PopX360Font(g_fontTitle);
+
+    // Where X360Remap lives on the console (HB 2026-12-12): the hard drive or a USB stick.
+    // The choice is the Studio folder itself (remote_dir), so Receive / Send follow it.
+    {
+        WinSettings& ws = plat::Settings();
+        const bool usb = _strnicmp(ws.remoteDir, "/Usb0/", 6) == 0;
+        ImGui::TextUnformatted(L4("Installer sur :", "Install on:", "Instalar en:", "Instalar em:"));
+        ImGui::SameLine();
+        int pick = usb ? 1 : 0;
+        bool changed = ImGui::RadioButton(L4("Disque dur", "Hard drive", "Disco duro", "Disco rígido"), &pick, 0);
+        ImGui::SameLine();
+        changed = ImGui::RadioButton(L4("Clé USB", "USB stick", "Memoria USB", "Pendrive USB"), &pick, 1) || changed;
+        if (changed && !busy && (pick == 1) != usb) {
+            CopyRemoteDir(ws, pick == 1 ? "/Usb0/X360RemapStudio/" : "/Hdd1/X360RemapStudio/");
+            plat::SaveSettings();
+            consync::CheckInstallation();
+        }
+        Hint(L4("Le dossier X360RemapStudio et le plugin vont sur ce support. Recevoir et Envoyer le suivent aussi.",
+                "The X360RemapStudio folder and the plugin go on this drive. Receive and Send follow it too.",
+                "La carpeta X360RemapStudio y el plugin van a este soporte. Recibir y Enviar también lo siguen.",
+                "A pasta X360RemapStudio e o plugin vão para este suporte. Receber e Enviar também o seguem."));
+    }
 
     if (ImGui::Button(busy ? L4("En cours...", "Working...", "En curso...", "Em andamento...")
                            : L4("Vérifier la console", "Check the console", "Comprobar la consola", "Verificar o console")) && !busy)
@@ -892,9 +944,14 @@ void DrawInstallDialog() {
                            sver.empty() ? L4("inconnue (aucun journal reçu)", "unknown (no log received)", "desconocida (ningún registro)", "desconhecida (nenhum registro)") : sver.c_str(),
                            mismatch ? L4(" - différente du plugin : installe la même version des deux", " - differs from the plugin: install the same version of both",
                                          " - distinta del plugin: instala la misma versión de los dos", " - diferente do plugin: instale a mesma versão dos dois") : "");
-        ImGui::TextColored(kDim, "Hdd:\\X360Remap.xex : %s   Hdd:\\X360RemapStudio\\X360RemapStudio.xex : %s",
-                           c.pluginPresent ? "OK" : "-", c.studioAppPresent ? "OK" : "-");
+        const std::string dash = PluginDashPath(plat::Settings().remoteDir);
+        const std::string drv = dash.substr(0, 4);   // "Hdd:" or "Usb:"
+        ImGui::TextColored(kDim, "%s : %s   %s\\X360RemapStudio\\X360RemapStudio.xex : %s",
+                           dash.c_str(), c.pluginPresent ? "OK" : "-", drv.c_str(), c.studioAppPresent ? "OK" : "-");
         PopX360Font(g_fontSmall);
+
+        if (c.auroraHasStudio && ImGui::Button(L4("Mettre la jaquette du Studio dans Aurora", "Put the Studio's cover in Aurora", "Poner la carátula del Studio en Aurora", "Colocar a capa do Studio no Aurora")) && !busy)
+            consync::SendStudioCover();
 
         if (c.fixOffered) {
             ImGui::Separator();
@@ -1032,7 +1089,7 @@ void DrawPcDevicesDialog() {
     if (!s_askedThisSession && !s_noPcAsk && !WelcomeActive() &&
         StudioAskPcDevices(plat::Settings().destination, consync::State() == consync::LINK_CONNECTED, ModelPcDevicesToAsk()) &&
         !ImGui::IsPopupOpen("##dlg_pcdev") && !ImGui::IsPopupOpen("##dlg_wizard") &&
-        !ImGui::IsPopupOpen("##dlg_cam_finder")) {   // never over a camera search
+        !ImGui::IsPopupOpen("##dlg_cam_finder") && !ImGui::IsPopupOpen("##dlg_install") && !g_openInstall) {   // never over a camera search or the install dialog: it would close them
         s_askedThisSession = true;
         g_openPcDevices = true;
     }
@@ -1323,6 +1380,9 @@ void DrawInstallWizard() {
             ModelSetTab(0);
             ImGui::CloseCurrentPopup();
         }
+        ImGui::SameLine();
+        if (c.auroraHasStudio && ImGui::Button(L4("Mettre la jaquette du Studio dans Aurora", "Put the Studio's cover in Aurora", "Poner la carátula del Studio en Aurora", "Colocar a capa do Studio no Aurora")) && !busy)
+            consync::SendStudioCover();
     }
     ImGui::EndPopup();
 }
@@ -1352,6 +1412,10 @@ const ShortcutRow kShortcuts[] = {
       "Jugadores separados (por defecto, teclado/ratón = jugador 1) / unidos, guardado en players_merged.txt",
       "Jogadores separados (padrão, teclado/mouse = jogador 1) / mesclados, guardado em players_merged.txt" },
     { "Esc x2", "Studio de la console : retour à Aurora", "Console Studio: back to Aurora", "Studio de la consola: volver a Aurora", "Studio do console: voltar ao Aurora" },
+    { "Win + Shift + S", "Échange les joueurs : manette = joueur 1, clavier/souris = joueur 2 (encore une fois pour revenir), gardé dans players_pad_first.txt",
+      "Swap players: controller = player 1, keyboard/mouse = player 2 (again to go back), kept in players_pad_first.txt",
+      "Intercambia los jugadores: mando = jugador 1, teclado/ratón = jugador 2 (otra vez para volver), guardado en players_pad_first.txt",
+      "Troca os jogadores: controle = jogador 1, teclado/mouse = jogador 2 (de novo para voltar), guardado em players_pad_first.txt" },
     { "Win + Shift + X", "X360Remap en pause / actif (la vraie manette pilote le joueur 1)", "X360Remap paused / active (the real controller drives player 1)",
       "X360Remap en pausa / activo (el mando real controla al jugador 1)", "X360Remap em pausa / ativo (o controle real comanda o jogador 1)" },
     { "Shift + Alt + X", "Même interrupteur, pour les claviers sans touche Windows",
@@ -1396,170 +1460,188 @@ void DrawShortcutsDialog() {
 }
 
 // ============================================================================
-// Status bar
+// Console actions in the header (HB 2026-12-09: no bottom bar). Left of the tabs:
+// the console state (opens the connection settings), Receive and Send. Right of the
+// tabs: the menu with everything the bar's File / Logs / Advanced / page tool held.
 // ============================================================================
-void DrawStatusText() {
+// The full state line (tooltip) and a short label (button); returns its colour.
+ImVec4 ConsoleState(char* line, size_t n, char* shortLbl, size_t sn) {
     const WinSettings& s = plat::Settings();
     const consync::LinkState state = consync::State();
-    const bool busy = consync::Busy();
-    char line[256];
+    const char* con = L4("Console", "Console", "Consola", "Console");
     ImVec4 col = kDim;
-    if (busy) {
-        _snprintf(line, sizeof(line) - 1, "%s %s - %s", L4("Console", "Console", "Consola", "Console"), s.consoleIp,
-                  L4("échange en cours...", "exchange in progress...", "intercambio en curso...", "troca em andamento..."));
+    if (consync::Busy()) {
+        _snprintf(line, n - 1, "%s %s - %s", con, s.consoleIp, L4("échange en cours...", "exchange in progress...", "intercambio en curso...", "troca em andamento..."));
+        _snprintf(shortLbl, sn - 1, "%s", L4("Échange...", "Exchanging...", "Intercambiando...", "Trocando..."));
         col = kGold;
     } else if (state == consync::LINK_CONNECTED) {
+        const char* ok = L4("connectée", "connected", "conectada", "conectado");
         if (!consync::PluginVersion().empty() && consync::DashboardBuild() > 0)
-            _snprintf(line, sizeof(line) - 1, "%s %s - %s - plugin %s - dashboard %d", L4("Console", "Console", "Consola", "Console"),
-                      s.consoleIp, L4("connectée", "connected", "conectada", "conectado"), consync::PluginVersion().c_str(),
-                      consync::DashboardBuild());
+            _snprintf(line, n - 1, "%s %s - %s - plugin %s - dashboard %d", con, s.consoleIp, ok, consync::PluginVersion().c_str(), consync::DashboardBuild());
         else if (!consync::PluginVersion().empty())
-            _snprintf(line, sizeof(line) - 1, "%s %s - %s - plugin %s", L4("Console", "Console", "Consola", "Console"), s.consoleIp,
-                      L4("connectée", "connected", "conectada", "conectado"), consync::PluginVersion().c_str());
+            _snprintf(line, n - 1, "%s %s - %s - plugin %s", con, s.consoleIp, ok, consync::PluginVersion().c_str());
         else
-            _snprintf(line, sizeof(line) - 1, "%s %s - %s - %s", L4("Console", "Console", "Consola", "Console"), s.consoleIp,
-                      L4("connectée", "connected", "conectada", "conectado"),
+            _snprintf(line, n - 1, "%s %s - %s - %s", con, s.consoleIp, ok,
                       L4("plugin : version inconnue (aucun journal reçu)", "plugin: version unknown (no log received)",
                          "plugin: versión desconocida (ningún registro recibido)", "plugin: versão desconhecida (nenhum registro recebido)"));
+        _snprintf(shortLbl, sn - 1, "%s %s", con, s.consoleIp);
         col = kGreen;
     } else if (state == consync::LINK_ERROR) {
-        _snprintf(line, sizeof(line) - 1, "%s %s - %s", L4("Console", "Console", "Consola", "Console"), s.consoleIp,
-                  L4("injoignable", "unreachable", "inaccesible", "inacessível"));
+        _snprintf(line, n - 1, "%s %s - %s", con, s.consoleIp, L4("injoignable", "unreachable", "inaccesible", "inacessível"));
+        _snprintf(shortLbl, sn - 1, "%s", L4("Console injoignable", "Console unreachable", "Consola inaccesible", "Console inacessível"));
         col = kRed;
     } else {
-        _snprintf(line, sizeof(line) - 1, "%s", L4("Hors ligne - fichier local", "Offline - local file", "Sin conexión - archivo local", "Offline - arquivo local"));
+        _snprintf(line, n - 1, "%s", L4("Hors ligne - fichier local", "Offline - local file", "Sin conexión - archivo local", "Offline - arquivo local"));
+        _snprintf(shortLbl, sn - 1, "%s", L4("Hors ligne", "Offline", "Sin conexión", "Offline"));
     }
-    line[sizeof(line) - 1] = 0;
-
-    // The whole status text is the button that opens the connection settings.
-    const ImVec2 pos = ImGui::GetCursorScreenPos();
-    const float dot = 5.0f * g_k, h = ImGui::GetFrameHeight();
-    const ImVec2 textSize = ImGui::CalcTextSize(line);
-    if (ImGui::InvisibleButton("##status", ImVec2(textSize.x + dot * 2.0f + 14.0f * g_k, h))) g_openConnection = true;
-    const bool hovered = ImGui::IsItemHovered();
-    ImDrawList* dl = ImGui::GetWindowDrawList();
-    dl->AddCircleFilled(ImVec2(pos.x + dot + 2.0f, pos.y + h * 0.5f), dot, ImGui::GetColorU32(col), 16);
-    dl->AddText(ImVec2(pos.x + dot * 2.0f + 10.0f * g_k, pos.y + (h - textSize.y) * 0.5f),
-                ImGui::GetColorU32(hovered ? ImVec4(1, 1, 1, 1) : col), line);
-    if (hovered) ImGui::SetTooltip("%s", L4("Réglages de connexion", "Connection settings", "Ajustes de conexión", "Configurações de conexão"));
-
-    if (consync::UpdateInfo().available) {
-        ImGui::SameLine(0.0f, 18.0f * g_k);
-        ImGui::PushStyleColor(ImGuiCol_Text, kGold);
-        char upd[160];
-        _snprintf(upd, sizeof(upd) - 1, "%s %s", L4("Nouvelle version :", "New version:", "Nueva versión:", "Nova versão:"),
-                  consync::UpdateInfo().release.name.c_str());
-        upd[sizeof(upd) - 1] = 0;
-        if (ImGui::SmallButton(upd)) g_openInstall = true;
-        ImGui::PopStyleColor();
-    }
-    if (consync::Dirty()) {
-        ImGui::SameLine(0.0f, 18.0f * g_k);
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextColored(kGold, "%s", L4("Changements non envoyés", "Changes not sent", "Cambios sin enviar", "Alterações não enviadas"));
-    }
+    line[n - 1] = 0; shortLbl[sn - 1] = 0;
+    return col;
 }
 
-void DrawStatusBar(float canvasW, float canvasH) {
-    const float barH = UiWinBarHeight(canvasW);
-    ImGui::SetNextWindowPos(ImVec2(0.0f, canvasH));
-    ImGui::SetNextWindowSize(ImVec2(canvasW, barH));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f * g_k, 4.0f * g_k));
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10.0f * g_k, 4.0f * g_k));
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.0f * g_k, 4.0f * g_k));
-    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.035f, 0.055f, 0.085f, 1.0f));
-    ImGui::Begin("##statusbar", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
-                 ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBringToFrontOnFocus);
-    PushX360Font(g_fontSmall);
+void DrawMainMenu(int tab) {
+    if (!ImGui::BeginPopup("##main_menu")) return;
+    if (consync::UpdateInfo().available) {
+        char upd[160];
+        _snprintf(upd, sizeof(upd) - 1, "%s %s", L4("Nouvelle version :", "New version:", "Nueva versión:", "Nova versão:"), consync::UpdateInfo().release.name.c_str());
+        upd[sizeof(upd) - 1] = 0;
+        ImGui::PushStyleColor(ImGuiCol_Text, kGold);
+        if (ImGui::Selectable(upd)) g_openInstall = true;
+        ImGui::PopStyleColor();
+        ImGui::Separator();
+    }
+    if (tab == 1 && ImGui::Selectable(L4("Visée directe du jeu...", "Game direct aim...", "Apuntado directo del juego...", "Mira direta do jogo..."))) g_openGameAim = true;
+    if (ImGui::Selectable(L4("Raccourcis...", "Shortcuts...", "Atajos...", "Atalhos..."))) g_openShortcuts = true;
+    ImGui::Separator();
+    if (ImGui::Selectable(L4("Où jouer (console, Xenia)...", "Where to play (console, Xenia)...", "Dónde jugar (consola, Xenia)...", "Onde jogar (console, Xenia)..."))) WelcomeOpen();
+    if (ImGui::Selectable(L4("Installer X360Remap sur la console (assistant)...", "Install X360Remap on the console (wizard)...",
+                             "Instalar X360Remap en la consola (asistente)...", "Instalar o X360Remap no console (assistente)..."))) g_openWizard = true;
+    if (ImGui::Selectable(L4("Ouvrir un X360Remap.json...", "Open an X360Remap.json...", "Abrir un X360Remap.json...", "Abrir um X360Remap.json..."))) OpenLocalConfig();
+    if (ImGui::Selectable(L4("Enregistrer une copie...", "Save a copy...", "Guardar una copia...", "Salvar uma cópia..."))) SaveLocalCopy();
+    if (tab == 1) {
+        if (ImGui::Selectable(L4("Exporter le profil du jeu...", "Export the game's profile...", "Exportar el perfil del juego...", "Exportar o perfil do jogo..."))) ExportSelectedProfile();
+        if (ImGui::Selectable(L4("Importer un profil de jeu...", "Import a game profile...", "Importar un perfil de juego...", "Importar um perfil de jogo..."))) ImportProfileFile();
+    }
+    ImGui::Separator();
+    if (ImGui::Selectable(L4("Connexion à la console...", "Console connection...", "Conexión con la consola...", "Conexão com o console..."))) g_openConnection = true;
+    if (ImGui::Selectable(L4("Installation et réparation...", "Install & repair...", "Instalación y reparación...", "Instalação e reparo..."))) g_openInstall = true;
+    if (ImGui::Selectable(L4("Jaquette du Studio dans Aurora", "Studio cover in Aurora", "Carátula del Studio en Aurora", "Capa do Studio no Aurora")) && !consync::Busy()) {
+        if (plat::Settings().consoleIp[0]) consync::SendStudioCover();   // a message says sent, or why not
+        else g_openConnection = true;
+    }
+    if (ImGui::Selectable(L4("Périphériques du PC...", "Devices of this PC...", "Dispositivos del PC...", "Dispositivos do PC..."))) g_openPcDevices = true;
+    if (ImGui::Selectable(L4("Partage des adresses...", "Address sharing...", "Compartir direcciones...", "Compartilhar endereços..."))) g_openShare = true;
+    ImGui::Separator();
+    if (IsLinkIntact(kKofiUrl, kKofiUrlHash) && ImGui::Selectable("Ko-fi")) plat::OpenUrl(kKofiUrl);
+    if (IsLinkIntact(kGithubUrl, kGithubUrlHash) && ImGui::Selectable("GitHub - X360Remap")) plat::OpenUrl(kGithubUrl);
+    if (IsLinkIntact(kReleasesUrl, kReleasesUrlHash) &&
+        ImGui::Selectable(L4("Dernière version", "Latest version", "Última versión", "Última versão"))) plat::OpenUrl(kReleasesUrl);
+    ImGui::EndPopup();
+}
 
-    DrawStatusText();
-
-    // Buttons, right-aligned: [page tools] [Receive] [Send] [File] [Logs] [Advanced]
-    const int tab = ModelActiveTab();
-    const char* toolLabel = tab == 0 ? L4("Souris avancé...", "Mouse advanced...", "Ratón avanzado...", "Mouse avançado...")
-                          : tab == 1 ? L4("Visée directe du jeu...", "Game direct aim...", "Apuntado directo del juego...", "Mira direta do jogo...")
-                          : tab <= 3 ? L4("Raccourcis", "Shortcuts", "Atajos", "Atalhos")   // in-game display and how-to pages
-                                     : L4("Liens", "Links", "Enlaces", "Links");
-    const char* labels[6] = {
-        toolLabel,
-        L4("Recevoir", "Receive", "Recibir", "Receber"),
-        L4("Envoyer", "Send", "Enviar", "Enviar"),
-        L4("Fichier", "File", "Archivo", "Arquivo"),
-        L4("Journaux", "Logs", "Registros", "Registros"),
-        L4("Avancé", "Advanced", "Avanzado", "Avançado"),
-    };
-    const ImGuiStyle& st = ImGui::GetStyle();
-    float total = 0.0f;
-    for (int i = 0; i < 6; i++) total += ImGui::CalcTextSize(labels[i]).x + st.FramePadding.x * 2.0f + (i ? st.ItemSpacing.x : 0.0f);
-    ImGui::SameLine(canvasW - total - st.WindowPadding.x);
-
+// Console actions on the Remap page only, under Measure / Calibrate (HB 2026-12-11: the header
+// holds the page tabs and nothing else). Drawn in the pages' window, so nothing covers the page.
+void DrawRemapActions(float canvasW) {
+    using kit::Begin; using kit::P; using kit::Col; using kit::Txt; using kit::ActionButton; using kit::g_dl; using kit::g_k;
+    using kit::BTN_TERTIARY; using kit::BTN_SECONDARY; using kit::BTN_PRIMARY;
+    Begin(canvasW);
     const bool busy = consync::Busy();
-    if (ImGui::Button(labels[0])) {
-        if (tab == 0) g_openMouseExtra = true;
-        else if (tab == 1) g_openGameAim = true;
-        else if (tab <= 3) g_openShortcuts = true;
-        else ImGui::OpenPopup("##tools_menu");
-    }
-    if (ImGui::BeginPopup("##tools_menu")) {
-        {
-            if (IsLinkIntact(kKofiUrl, kKofiUrlHash) && ImGui::Selectable("Ko-fi")) plat::OpenUrl(kKofiUrl);
-            if (IsLinkIntact(kGithubUrl, kGithubUrlHash) && ImGui::Selectable("GitHub - X360Remap")) plat::OpenUrl(kGithubUrl);
-            if (IsLinkIntact(kReleasesUrl, kReleasesUrlHash) &&
-                ImGui::Selectable(L4("Dernière version", "Latest version", "Última versión", "Última versão"))) plat::OpenUrl(kReleasesUrl);
-        }
-        ImGui::EndPopup();
-    }
-    ImGui::SameLine();
-    if (ImGui::Button(labels[1]) && !busy) {
+    const bool dirty = consync::Dirty();
+
+    // console state, next to the version and plugin state at the bottom left
+    char line[256], lbl[96];
+    const ImVec4 col = ConsoleState(line, sizeof(line), lbl, sizeof(lbl));
+    const unsigned rgb = ((unsigned)(col.x * 255.0f) << 16) | ((unsigned)(col.y * 255.0f) << 8) | (unsigned)(col.z * 255.0f);
+    float sw = 0.0f;
+    char btn[112];
+    _snprintf(btn, sizeof(btn) - 1, "     %s", lbl); btn[sizeof(btn) - 1] = 0;   // room for the dot
+    if (ActionButton("##remap_console", 268.0f, 662.0f, btn, BTN_TERTIARY, 0, true, 28.0f, &sw)) g_openConnection = true;
+    g_dl->AddCircleFilled(P(268.0f + 16.0f, 676.0f), 4.5f * g_k, Col(rgb), 16);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("%s\n%s", line, L4("Clic : réglages de connexion", "Click: connection settings", "Clic: ajustes de conexión", "Clique: configurações de conexão"));
+
+    // one row, on the two columns of Measure (432..666) and Calibrate (676..910)
+    const float y = 654.0f, h = 34.0f;
+    if (ActionButton("##remap_receive", 432.0f, y, L4("Recevoir", "Receive", "Recibir", "Receber"), BTN_SECONDARY, 0, !busy, h, nullptr, 113.0f)) {
         if (plat::Settings().consoleIp[0]) consync::Pull();
         else g_openConnection = true;
     }
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("%s", L4("Charger les réglages de la console", "Load the settings of the console",
                                    "Cargar los ajustes de la consola", "Carregar as configurações do console"));
-    ImGui::SameLine();
-    const bool dirty = consync::Dirty();
-    if (dirty) ImGui::PushStyleColor(ImGuiCol_Text, kGold);
-    const bool send = ImGui::Button(labels[2]);
-    if (dirty) ImGui::PopStyleColor();
-    if (send && !busy) {
+    if (ActionButton("##remap_send", 553.0f, y, L4("Envoyer", "Send", "Enviar", "Enviar"), dirty ? BTN_PRIMARY : BTN_SECONDARY, 0, !busy, h, nullptr, 113.0f)) {
         if (plat::Settings().consoleIp[0]) consync::Push();
         else g_openConnection = true;
     }
     if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("%s", L4("Envoyer les réglages à la console (vérifié, ancienne version gardée en .bak)",
-                                   "Send the settings to the console (verified, previous version kept as .bak)",
-                                   "Enviar los ajustes a la consola (verificado, versión anterior guardada como .bak)",
-                                   "Enviar as configurações ao console (verificado, versão anterior mantida como .bak)"));
-    ImGui::SameLine();
-    if (ImGui::Button(labels[3])) ImGui::OpenPopup("##file_menu");
-    if (ImGui::BeginPopup("##file_menu")) {
-        if (ImGui::Selectable(L4("Où jouer (console, Xenia)...", "Where to play (console, Xenia)...", "Dónde jugar (consola, Xenia)...", "Onde jogar (console, Xenia)..."))) WelcomeOpen();
-        if (ImGui::Selectable(L4("Installer X360Remap sur la console (assistant)...", "Install X360Remap on the console (wizard)...",
-                                 "Instalar X360Remap en la consola (asistente)...", "Instalar o X360Remap no console (assistente)..."))) g_openWizard = true;
-        if (ImGui::Selectable(L4("Ouvrir un X360Remap.json...", "Open an X360Remap.json...", "Abrir un X360Remap.json...", "Abrir um X360Remap.json..."))) OpenLocalConfig();
-        if (ImGui::Selectable(L4("Enregistrer une copie...", "Save a copy...", "Guardar una copia...", "Salvar uma cópia..."))) SaveLocalCopy();
-        if (ImGui::Selectable(L4("Connexion à la console...", "Console connection...", "Conexión con la consola...", "Conexão com o console..."))) g_openConnection = true;
-        if (ImGui::Selectable(L4("Installation et réparation...", "Install & repair...", "Instalación y reparación...", "Instalação e reparo..."))) g_openInstall = true;
-        if (tab == 1) {
-            if (ImGui::Selectable(L4("Exporter le profil du jeu...", "Export the game's profile...", "Exportar el perfil del juego...", "Exportar o perfil do jogo..."))) ExportSelectedProfile();
-            if (ImGui::Selectable(L4("Importer un profil de jeu...", "Import a game profile...", "Importar un perfil de juego...", "Importar um perfil de jogo..."))) ImportProfileFile();
-        }
-        if (ImGui::Selectable(L4("Périphériques du PC...", "Devices of this PC...", "Dispositivos del PC...", "Dispositivos do PC..."))) g_openPcDevices = true;
-        ImGui::EndPopup();
-    }
-    ImGui::SameLine();
-    if (ImGui::Button(labels[4])) g_openLogs = true;
-    ImGui::SameLine();
-    if (ImGui::Button(labels[5])) g_openAdvanced = true;
+        ImGui::SetTooltip("%s%s", dirty ? L4("Changements non envoyés.\n", "Changes not sent.\n", "Cambios sin enviar.\n", "Alterações não enviadas.\n") : "",
+                          L4("Envoyer les réglages à la console (vérifié, ancienne version gardée en .bak)",
+                             "Send the settings to the console (verified, previous version kept as .bak)",
+                             "Enviar los ajustes a la consola (verificado, versión anterior guardada como .bak)",
+                             "Enviar as configurações ao console (verificado, versão anterior mantida como .bak)"));
+    if (dirty) g_dl->AddCircleFilled(P(553.0f + 113.0f - 8.0f, y + 8.0f), 4.0f * g_k, Col(0xF5D35A), 12);
 
-    // The dialogs are opened from this window so that they share its ID stack,
-    // but with the normal theme, not the compact style of the bar.
+    const float tw = (234.0f - 16.0f) / 3.0f;
+    if (ActionButton("##remap_file", 676.0f, y, L4("Fichier", "File", "Archivo", "Arquivo"), BTN_TERTIARY, 0, true, h, nullptr, tw))
+        ImGui::OpenPopup("##main_menu");
+    if (consync::UpdateInfo().available) g_dl->AddCircleFilled(P(676.0f + tw - 8.0f, y + 8.0f), 4.0f * g_k, Col(0xF5D35A), 12);
+    if (ActionButton("##remap_logs", 676.0f + tw + 8.0f, y, L4("Journaux", "Logs", "Registros", "Registros"), BTN_TERTIARY, 0, true, h, nullptr, tw))
+        g_openLogs = true;
+    if (ActionButton("##remap_adv", 676.0f + 2.0f * (tw + 8.0f), y, L4("Avancé", "Advanced", "Avanzado", "Avançado"), BTN_TERTIARY, 0, true, h, nullptr, tw))
+        g_openAdvanced = true;
+    if (g_openMenu) { ImGui::OpenPopup("##main_menu"); g_openMenu = false; }   // --open=menu (screenshots)
+    if (ImGui::IsPopupOpen("##main_menu")) ImGui::SetNextWindowPos(P(676.0f, y - 6.0f), ImGuiCond_Appearing, ImVec2(0.0f, 1.0f));   // above its button
+    PushX360Font(g_fontSmall);
+    DrawMainMenu(1);   // the game items act on the game picked on the Games page
     PopX360Font(g_fontSmall);
-    ImGui::PopStyleColor();
-    ImGui::PopStyleVar(5);
+}
+
+// ============================================================================
+// Dialog: share the camera lines? (HB 2026-12-19) At the first start, before any other dialog,
+// and from the menu. true while shown: the other dialogs wait.
+// ============================================================================
+bool DrawShareDialog() {
+    WinSettings& s = plat::Settings();
+    if (g_openShare || (StudioAskShare(s.shareLines, WelcomeActive(), SharedLinesOffline()) && !ImGui::IsPopupOpen("##dlg_share"))) {
+        ImGui::OpenPopup("##dlg_share");
+        g_openShare = false;
+    }
+    CenterNext(0, 0);
+    if (!ImGui::BeginPopupModal("##dlg_share", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar)) return false;
+    if (s.shareLines) DialogCloseCross();   // the first time, only an answer closes it
+    PushX360Font(g_fontTitle);
+    ImGui::TextUnformatted(L4("Aider les autres joueurs ?", "Help other players?", "¿Ayudar a otros jugadores?", "Ajudar outros jogadores?"));
+    PopX360Font(g_fontTitle);
+    Hint(L4("Le Studio peut partager les adresses de visée directe que tu trouves. Il envoie l'adresse, le nom du jeu et un numéro tiré au hasard, pour compter chaque joueur une seule fois. Ni ton nom, ni ton e-mail, ni tes journaux.",
+            "The Studio can share the direct aim addresses you find. It sends the address, the game's name and a random number, to count each player only once. Not your name, your email or your logs.",
+            "El Studio puede compartir las direcciones de apuntado directo que encuentres. Envía la dirección, el nombre del juego y un número al azar, para contar a cada jugador una sola vez. Ni tu nombre, ni tu correo, ni tus registros.",
+            "O Studio pode compartilhar os endereços de mira direta que você encontrar. Ele envia o endereço, o nome do jogo e um número aleatório, para contar cada jogador uma só vez. Nem seu nome, nem seu e-mail, nem seus registros."));
+    ImGui::Spacing();
+    Hint(L4("Si tu refuses, tu reçois quand même les adresses des autres pour tes jeux. Les journaux ne partent que si tu envoies un rapport. Tu peux changer d'avis : Fichier > Partage des adresses.",
+            "If you say no, you still get the other players' addresses for your games. Logs leave only when you send a report. You can change your mind: File > Address sharing.",
+            "Si dices que no, sigues recibiendo las direcciones de los demás para tus juegos. Los registros solo salen si envías un informe. Puedes cambiar de idea: Archivo > Compartir direcciones.",
+            "Se recusar, você ainda recebe os endereços dos outros para seus jogos. Os registros só saem se você enviar um relatório. Você pode mudar de ideia: Arquivo > Compartilhar endereços."));
+    ImGui::Spacing();
+    if (s.shareLines) {
+        ImGui::TextColored(kDim, "%s", s.shareLines == 1 ? L4("Choix actuel : partager", "Current choice: share", "Elección actual: compartir", "Escolha atual: compartilhar")
+                                                        : L4("Choix actuel : ne pas partager", "Current choice: do not share", "Elección actual: no compartir", "Escolha atual: não compartilhar"));
+        ImGui::Spacing();
+    }
+    int answer = 0;
+    if (ImGui::Button(L4("Oui, partager", "Yes, share", "Sí, compartir", "Sim, compartilhar"))) answer = 1;
+    ImGui::SameLine();
+    if (ImGui::Button(L4("Non merci", "No thanks", "No, gracias", "Não, obrigado"))) answer = 2;
+    if (answer) {
+        s.shareLines = answer;
+        plat::SaveSettings();
+        plat::Log("Camera line sharing: %s", answer == 1 ? "yes" : "no");
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+    return true;
+}
+
+void DrawDialogs() {
+    if (DrawShareDialog()) return;
     DrawConnectionDialog();
     DrawConflictDialog();
     DrawMouseExtraDialog();
@@ -1571,25 +1653,28 @@ void DrawStatusBar(float canvasW, float canvasH) {
     DrawInstallDialog();
     DrawPcDevicesDialog();
     DrawInstallWizard();
-
-    ImGui::End();
 }
 
 }  // namespace
 
-float UiWinBarHeight(float canvasW) { return 36.0f * (canvasW / 1280.0f); }
+float UiWinBarHeight(float canvasW) { (void)canvasW; return 0.0f; }   // no bottom bar since 2026-12-09
 
 void UiWinOpenDialog(const char* name) {
     if (!name) return;
     if (strcmp(name, "connection") == 0) g_openConnection = true;
     else if (strcmp(name, "aim") == 0) g_openMouseExtra = true;
     else if (strcmp(name, "game") == 0) g_openGameAim = true;
+    else if (strcmp(name, "games-open") == 0) ModelGamesOpenDemo();
+    else if (strcmp(name, "games-folders") == 0) ModelGamesFoldersDemo();
+    else if (strcmp(name, "games-covers") == 0) ModelGamesCoversDemo();
     else if (strcmp(name, "camfinder") == 0) g_openCamFinder = true;
     else if (strncmp(name, "camfinder-", 10) == 0) { g_openCamFinder = true; g_camDemo = name + 10; }
     else if (strncmp(name, "play-", 5) == 0) XeniaPlayDemo(name + 5);   // Direct aim page states (with --tab=5)
     else if (strcmp(name, "aim-consent") == 0) AimPageShowPadConsent();
+    else if (strcmp(name, "share") == 0) g_openShare = true;
     else if (strcmp(name, "welcome") == 0) WelcomeOpen();
     else if (strcmp(name, "logs") == 0) g_openLogs = true;
+    else if (strcmp(name, "menu") == 0) g_openMenu = true;
     else if (strcmp(name, "advanced") == 0) g_openAdvanced = true;
     else if (strcmp(name, "shortcuts") == 0) g_openShortcuts = true;
     else if (strcmp(name, "install") == 0) g_openInstall = true;
@@ -1605,6 +1690,7 @@ void UiWinOpenDialog(const char* name) {
         if (strcmp(name, "pad-demo-turbo") == 0) UiGlossyDemoTurbo();
         if (strcmp(name, "pad-demo-ask") == 0) UiGlossyDemoPadAsk();
     }
+    else if (strcmp(name, "portmap-demo") == 0) ModelDemoPortMap();
     else if (strncmp(name, "howto-console", 13) == 0) {   // howto-console0..4: the console How it works page
         ModelDemoHowTo(name[13] ? name[13] - '0' : 0);
     }
@@ -1627,5 +1713,7 @@ void UiWinOpenCamFinder(uint32_t titleId, const std::string& name) {
 void UiWinDraw(float canvasW, float canvasH, void* hwnd) {
     g_k = canvasW / 1280.0f;
     g_hwnd = hwnd;
-    DrawStatusBar(canvasW, canvasH);
+    (void)canvasH;
+    if (ModelActiveTab() == 0 && !WelcomeActive() && !ModelPadViewOpen() && !UiGlossyMenuOpen()) DrawRemapActions(canvasW);
+    DrawDialogs();
 }

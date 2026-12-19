@@ -108,6 +108,23 @@ bool HttpGet(const std::string& url, std::string& body, std::string& err) {
     return ok;
 }
 
+std::vector<std::string> CoverFrontUrls(const std::string& json) {
+    std::vector<std::string> official, others;
+    rapidjson::Document d;
+    d.Parse(json.c_str());
+    if (d.HasParseError() || !d.IsArray()) return official;
+    for (rapidjson::SizeType i = 0; i < d.Size(); i++) {
+        const rapidjson::Value& e = d[i];
+        if (!e.IsObject() || !e.HasMember("front") || !e["front"].IsString() || !e["front"].GetStringLength()) continue;
+        std::string url = e["front"].GetString();
+        if (url.compare(0, 7, "http://") == 0) url = "https://" + url.substr(7);   // the site answers on both
+        const bool off = e.HasMember("official") && e["official"].IsBool() && e["official"].GetBool();
+        (off ? official : others).push_back(url);
+    }
+    official.insert(official.end(), others.begin(), others.end());
+    return official;
+}
+
 bool ParseNewestRelease(const std::string& json, bool includePreviews, ReleaseInfo& out) {
     rapidjson::Document d;
     d.Parse(json.c_str());

@@ -36,8 +36,8 @@ const uint32_t kGithubUrlHash = 0x22422515u;
 const char* const kReleasesUrl = "github.com/HB-Agadir/X360Remap/releases/latest";
 const uint32_t kReleasesUrlHash = 0x985D5759u;
 
-const char* const kYoutubeUrl = "youtube.com/@X360Remap";
-const uint32_t kYoutubeUrlHash = 0xC5735EA2u;
+const char* const kYoutubeUrl = "youtube.com/@HB-Agadir";   // new channel 2026-12-02
+const uint32_t kYoutubeUrlHash = 0xA2B3C225u;
 
 uint32_t Fnv1aHash(const char* s) {
     uint32_t h = 2166136261u;

@@ -1,9 +1,13 @@
 #include "aim_page_win.h"
 
 #include <windows.h>
+#include <shobjidl.h>
 
+#include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
+#include <thread>
 #include <string>
 #include <vector>
 
@@ -46,6 +50,11 @@ struct Page {
     PlayJobState lastJob = PLAYJOB_IDLE;
     bool askPad = false;              // "Play" clicked, the pad is not there yet: asking first (spec)
     uint64_t cfgStamp = 0;            // X360Remap.json written to the pad while playing
+    std::vector<std::string> folders; // Games page: game folders scanned for games (game_folders.txt)
+    std::vector<int> folderGames;     // games found in each at the last scan
+    std::vector<std::vector<XeniaGame> > folderFound;   // what the last finished scan found, per folder
+    bool foldersLoaded = false;
+    std::vector<AimGameInfo> info;    // AimPageGames()
 } g;
 
 const unsigned kRed = 0xF08A80, kAmber = 0xF5D459;
@@ -58,7 +67,8 @@ std::string PadProfileNow() {
 
 void StartPlay(const std::string& exe, const std::string& game, uint32_t tid) {
     g.cfgStamp = plat::FileStamp(ModelConfigPath());
-    XeniaPlayStart(exe, game, tid, PadProfileNow());
+    const ModelDevice ms = ModelSelectedMouse();
+    XeniaPlayStart(exe, game, tid, PadProfileNow(), ResolveEffectiveMouseSettings(ms.valid ? FindMapping(ms.vid, ms.pid) : nullptr, tid));
 }
 
 std::string FolderOf(const std::string& path) {
@@ -81,16 +91,87 @@ GameStatus StatusOf(uint32_t tid) {
     if (!tid) return GS_UNKNOWN;
     GameCameraInfo c;
     GameCameras(tid, c);
-    return !c.builtin.empty() ? GS_BUILT_IN : !c.learned.empty() ? GS_FOUND : GS_NOT_YET;
+    return !c.xenia.empty() ? GS_FOUND : !c.builtin.empty() ? GS_BUILT_IN : GS_NOT_YET;   // Xenia reads its own lines first
 }
 
 void RefreshStatuses() {
-    g.camStamp = plat::FileStamp(plat::WorkFile("camera_addresses.txt"));
+    g.camStamp = CameraFilesStamp();
     for (size_t i = 0; i < g.rows.size(); i++) g.rows[i].status = StatusOf(g.rows[i].game.titleId);
 }
 
+std::string FoldersFile() { return plat::DataDir() + "game_folders.txt"; }
+
+void LoadFolders() {
+    g.foldersLoaded = true;
+    g.folders.clear();
+    std::string text;
+    plat::ReadWholeFile(FoldersFile(), text);
+    size_t a = 0;
+    while (a < text.size()) {
+        size_t b = text.find('\n', a);
+        if (b == std::string::npos) b = text.size();
+        std::string line = text.substr(a, b - a);
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+        if (!line.empty()) g.folders.push_back(line);
+        a = b + 1;
+    }
+}
+
+// The folder scan runs on its own thread (a big library takes seconds): the page keeps drawing and
+// shows how far it is. The result is taken on the UI thread (TakeScan), then the list is rebuilt.
+struct Scan {
+    std::thread thread;
+    std::atomic<bool> running{ false }, finished{ false };
+    std::atomic<int> done{ 0 }, total{ 0 };
+    std::vector<std::string> folders;
+    std::vector<std::vector<XeniaGame> > found;
+    ~Scan() { if (thread.joinable()) thread.detach(); }   // closing mid-scan: the process ends, do not wait for it
+} s_scan;
+
+void StartScan() {
+    if (s_scan.running) return;
+    if (s_scan.thread.joinable()) s_scan.thread.join();
+    s_scan.folders = g.folders;
+    s_scan.found.assign(g.folders.size(), std::vector<XeniaGame>());
+    s_scan.done = 0; s_scan.total = 0; s_scan.finished = false; s_scan.running = true;
+    s_scan.thread = std::thread([] {
+        std::vector<std::vector<std::string> > files(s_scan.folders.size());
+        int total = 0;
+        for (size_t f = 0; f < files.size(); f++) { files[f] = ListGameFiles(s_scan.folders[f]); total += (int)files[f].size(); }
+        s_scan.total = total > 0 ? total : 1;
+        for (size_t f = 0; f < files.size(); f++)
+            for (size_t i = 0; i < files[f].size(); i++) {
+                XeniaGame game;
+                if (ReadGameEntry(files[f][i], &game)) s_scan.found[f].push_back(game);
+                s_scan.done++;
+            }
+        if (!total) s_scan.done = 1;
+        s_scan.finished = true;
+    });
+}
+
+void Reload();
+// The scan is over: its games go into the list (UI thread only).
+void TakeScan() {
+    if (!s_scan.running || !s_scan.finished) return;
+    s_scan.thread.join();
+    s_scan.running = false;
+    if (s_scan.folders == g.folders) g.folderFound = s_scan.found;   // folders changed meanwhile: scan again
+    else { StartScan(); return; }
+    Reload();
+}
+
+void SaveFolders() {
+    std::string text;
+    for (size_t i = 0; i < g.folders.size(); i++) text += g.folders[i] + "\r\n";
+    if (!plat::WriteWholeFile(FoldersFile(), text)) plat::Toast("%s", L4("Dossiers pas enregistrés", "Folders not saved", "Carpetas no guardadas", "Pastas não salvas"));
+}
+
 void Reload() {
+    const bool first = !g.loaded;
     g.loaded = true;
+    if (!g.foldersLoaded) LoadFolders();
+    if (first) StartScan();
     g.exe = plat::Settings().xeniaExe;
     const std::string keep = g.sel >= 0 && g.sel < (int)g.rows.size() ? g.rows[g.sel].game.path : std::string();
     g.rows.clear();
@@ -99,6 +180,16 @@ void Reload() {
         bool dup = false;
         for (size_t k = 0; k < games.size() && !dup; k++) dup = _stricmp(games[k].path.c_str(), g.added[i].path.c_str()) == 0;
         if (!dup) games.insert(games.begin(), g.added[i]);
+    }
+    g.folderGames.assign(g.folders.size(), 0);
+    for (size_t f = 0; f < g.folders.size() && f < g.folderFound.size(); f++) {   // Games page: the last scan of the game folders
+        const std::vector<XeniaGame>& found = g.folderFound[f];
+        g.folderGames[f] = (int)found.size();
+        for (size_t i = 0; i < found.size(); i++) {
+            bool dup = false;
+            for (size_t k = 0; k < games.size() && !dup; k++) dup = _stricmp(games[k].path.c_str(), found[i].path.c_str()) == 0;
+            if (!dup) games.push_back(found[i]);
+        }
     }
     g.sel = 0;
     for (size_t i = 0; i < games.size(); i++) {
@@ -216,14 +307,13 @@ void DrawXeniaCard(float x, float y, float w, float h, bool busy) {
     // Keys while playing, at the bottom of the card.
     const float ky = y + h - 150.0f;
     Section(x + 22.0f, ky, L4("EN JEU", "IN GAME", "EN EL JUEGO", "NO JOGO"));
-    const char* keys[5][2] = {
-        { "F12", L4("visée oui / non", "aim on / off", "apuntado sí / no", "mira sim / não") },
-        { "F5 / F6", L4("sensibilité - / +", "sensitivity - / +", "sensibilidad - / +", "sensibilidade - / +") },
-        { "F7", L4("inverser le vertical", "invert the vertical", "invertir el vertical", "inverter o vertical") },
+    const char* keys[4][2] = {
+        { "F12", L4("visée oui / non (souris rendue au PC)", "aim on / off (mouse back to the PC)", "apuntado sí / no (ratón al PC)", "mira sim / não (mouse de volta ao PC)") },
+        { "F8", L4("surcouche", "overlay", "superposición", "sobreposição") },
         { "F10", L4("arrêter la visée", "stop the aim", "detener el apuntado", "parar a mira") },
         { L4("Touches", "Keys", "Teclas", "Teclas"), L4("celles de ton profil", "those of your profile", "las de tu perfil", "as do seu perfil") },
     };
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < 4; i++) {
         Txt(g_fontGBodyM, 15.0f, x + 22.0f, ky + 26.0f + i * 23.0f, kGold, keys[i][0]);
         Txt(g_fontGSmall, 15.0f, x + 100.0f, ky + 26.0f + i * 23.0f, kTxt2, keys[i][1]);
     }
@@ -288,8 +378,13 @@ std::string JobText(const PlayJobView& v, unsigned* col) {
                   "Xenia está cargando el juego... (hasta 2 minutos)", "O Xenia está carregando o jogo... (até 2 minutos)");
     case PLAYJOB_PLAYING:
         *col = kGreen;
-        if (!v.hasCamera) { *col = kAmber; return L4("En jeu, sans visée souris : Trouver la caméra pour ce jeu.", "Playing, without mouse aim: Find the camera for this game.",
-                                                     "Jugando, sin apuntado con ratón: Encontrar la cámara de este juego.", "Jogando, sem mira com mouse: Encontrar a câmera deste jogo."); }
+        if (!v.hasCamera) {   // no camera: the mouse plays as the right stick
+            _snprintf(buf, sizeof(buf) - 1, L4("En jeu : souris = stick droit (%s, profil du jeu)   Visée %s (F12)", "Playing: mouse = right stick (%s, game profile)   Aim %s (F12)",
+                                               "Jugando: ratón = stick derecho (%s, perfil del juego)   Apuntado %s (F12)", "Jogando: mouse = analógico direito (%s, perfil do jogo)   Mira %s (F12)"),
+                      v.gimx ? "GIMX" : "Classic", v.aimOn ? "ON" : "OFF");
+            buf[sizeof(buf) - 1] = 0;
+            return buf;
+        }
         _snprintf(buf, sizeof(buf) - 1, "%s %s (F12)   %s %d", L4("Visée", "Aim", "Apuntado", "Mira"), v.aimOn ? "ON" : "OFF",
                   L4("sensibilité", "sensitivity", "sensibilidad", "sensibilidade"), v.sens);
         buf[sizeof(buf) - 1] = 0;
@@ -398,7 +493,9 @@ void DrawGameCard(float x, float y, float w, float h, const PlayJobView& v) {
             UiWinOpenCamFinder(r->game.titleId, r->game.name);
         if (r->game.titleId) by -= 56.0f;
         const bool canPlay = !g.exe.empty() && !CamFinderBusy();
-        if (PillButton("##aim_play", x + 22.0f, by, w - 44.0f, 48.0f, L4("Jouer dans Xenia", "Play in Xenia", "Jugar en Xenia", "Jogar no Xenia"), true) && canPlay) {
+        const bool playClicked = PillButton("##aim_play", x + 22.0f, by, w - 44.0f, 48.0f, L4("Jouer dans Xenia", "Play in Xenia", "Jugar en Xenia", "Jogar no Xenia"), true);
+        if (playClicked && g.exe.empty()) ChooseXenia();
+        else if (playClicked && canPlay) {
             if (PadNeedsConsent(g.pad)) g.askPad = true;
             else {
                 StartPlay(g.exe, r->game.path, r->game.titleId);
@@ -431,9 +528,155 @@ void DrawGameCard(float x, float y, float w, float h, const PlayJobView& v) {
 
 void AimPageShowPadConsent() { g.askPad = true; }
 
+const std::vector<AimGameInfo>& AimPageGames() {
+    TakeScan();
+    if (!g.loaded || g.exe != plat::Settings().xeniaExe) Reload();
+    const PlayJobView v = XeniaPlayView();
+    if ((g.lastJob == PLAYJOB_STARTING || g.lastJob == PLAYJOB_WAITING || g.lastJob == PLAYJOB_PLAYING) &&
+        (v.state == PLAYJOB_ENDED || v.state == PLAYJOB_FAILED)) Reload();
+    g.lastJob = v.state;
+    if (CameraFilesStamp() != g.camStamp) RefreshStatuses();
+    g.info.resize(g.rows.size());
+    for (size_t i = 0; i < g.rows.size(); i++) {
+        g.info[i].path = g.rows[i].game.path;
+        g.info[i].name = g.rows[i].game.name;
+        g.info[i].titleId = g.rows[i].game.titleId;
+        g.info[i].status = (int)g.rows[i].status;
+    }
+    return g.info;
+}
+
+void AimPageSelect(const std::string& path) {
+    for (size_t i = 0; i < g.rows.size(); i++)
+        if (_stricmp(g.rows[i].game.path.c_str(), path.c_str()) == 0) { if (g.sel != (int)i) g.askPad = false; g.sel = (int)i; return; }
+}
+
+AimPlayInfo AimPageInfo() {
+    AimPlayInfo i;
+    const PlayJobView v = XeniaPlayView();
+    i.busy = XeniaPlayBusy();
+    i.askPad = g.askPad;
+    i.foreignPad = g.pad == PAD_FOREIGN;
+    i.noXenia = g.exe.empty();
+    i.playingNoCamera = v.state == PLAYJOB_PLAYING && !v.hasCamera;
+    // "Session ended" says nothing the user does not see: only a running or failed session is told.
+    if (v.state != PLAYJOB_IDLE && v.state != PLAYJOB_ENDED) { unsigned c = kTxt2; i.jobText = JobText(v, &c); i.jobColor = c; }
+    return i;
+}
+
+void AimPagePlay() {
+    const Row* r = g.sel >= 0 && g.sel < (int)g.rows.size() ? &g.rows[g.sel] : nullptr;
+    if (!r || XeniaPlayBusy() || CamFinderBusy()) return;
+    if (g.exe.empty()) { ChooseXenia(); return; }
+    if (PadNeedsConsent(g.pad)) { g.askPad = true; return; }
+    StartPlay(g.exe, r->game.path, r->game.titleId);
+    g.lastJob = PLAYJOB_STARTING;
+}
+
+void AimPageAnswerPad(bool yes) {
+    g.askPad = false;
+    const Row* r = g.sel >= 0 && g.sel < (int)g.rows.size() ? &g.rows[g.sel] : nullptr;
+    if (!yes || !r) return;
+    StartPlay(g.exe, r->game.path, r->game.titleId);
+    g.lastJob = PLAYJOB_STARTING;
+}
+
+void AimPageStop() { XeniaPlayStop(); }
+
+// Playing without a camera line: the search needs the game running, the session gives way.
+void AimPageFind(uint32_t titleId, const std::string& name) {
+    if (XeniaPlayBusy()) {
+        const PlayJobView v = XeniaPlayView();
+        if (v.state != PLAYJOB_PLAYING) return;
+        XeniaPlayStop();
+        UiWinOpenCamFinder(v.runningTitle ? v.runningTitle : titleId, v.gameName.empty() ? name : v.gameName);
+        return;
+    }
+    if (titleId) UiWinOpenCamFinder(titleId, name);
+}
+
+// Xenia, its pad and the keys in game, in one line under the Games page card (was the left card of Direct aim).
+void AimPageDrawXeniaLine(float x, float y, float w) {
+    Begin(ImGui::GetIO().DisplaySize.x);
+    const char* name = g.exe.empty() ? L4("Xenia : pas encore choisi", "Xenia: not chosen yet", "Xenia: aún no elegido", "Xenia: ainda não escolhido")
+                     : XeniaKindOf(g.exe) == XENIA_MOUSEHOOK ? "Xenia Mousehook" : "Xenia Canary";
+    Txt(g_fontGBodyM, 16.0f, x, y, g.exe.empty() ? kAmber : kTxt2, name);
+    const float lx = x + TxtW(g_fontGBodyM, 16.0f, name) + 14.0f;
+    const char* link = g.exe.empty() ? L4("Choisir...", "Choose...", "Elegir...", "Escolher...") : L4("Changer...", "Change...", "Cambiar...", "Trocar...");
+    if (ActionButton("##games_xenia", lx, y - 4.0f, link, BTN_TERTIARY, 0, !XeniaPlayBusy(), 24.0f)) ChooseXenia();
+    Txt(g_fontGSmall, 14.0f, x, y + 26.0f, kTxt3,
+        Fit(g_fontGSmall, 14.0f, L4("En jeu : F12 visée oui/non  ·  F8 surcouche  ·  F10 arrêter  ·  sensibilité sur la fiche du jeu",
+                                    "In game: F12 aim on/off  ·  F8 overlay  ·  F10 stop  ·  sensitivity on the game page",
+                                    "En el juego: F12 apuntado sí/no  ·  F8 superposición  ·  F10 detener  ·  sensibilidad en la ficha",
+                                    "No jogo: F12 mira sim/não  ·  F8 sobreposição  ·  F10 parar  ·  sensibilidade na ficha do jogo"), w, false).c_str());
+}
+
+// "Game folders...": a folder picked here is scanned for .iso / .xex at every reload.
+void AimPageAddFolder() {
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);   // once per thread; S_FALSE when already done
+    IFileOpenDialog* dlg = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg))) || !dlg) return;
+    DWORD opts = 0;
+    dlg->GetOptions(&opts);
+    dlg->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
+    const std::wstring title = XeniaWide(L4("Dossier de tes jeux Xbox 360 (ISO, extraits, GOD, XBLA)", "Folder of your Xbox 360 games (ISO, extracted, GOD, XBLA)",
+                                            "Carpeta de tus juegos de Xbox 360 (ISO, extraídos, GOD, XBLA)", "Pasta dos seus jogos de Xbox 360 (ISO, extraídos, GOD, XBLA)"));
+    dlg->SetTitle(title.c_str());
+    std::string folder;
+    if (SUCCEEDED(dlg->Show(GetActiveWindow()))) {
+        IShellItem* item = nullptr;
+        if (SUCCEEDED(dlg->GetResult(&item)) && item) {
+            PWSTR wpath = nullptr;
+            if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &wpath)) && wpath) {
+                const int n = WideCharToMultiByte(CP_UTF8, 0, wpath, -1, nullptr, 0, nullptr, nullptr);
+                if (n > 1) { folder.resize(n - 1); WideCharToMultiByte(CP_UTF8, 0, wpath, -1, &folder[0], n, nullptr, nullptr); }
+                CoTaskMemFree(wpath);
+            }
+            item->Release();
+        }
+    }
+    dlg->Release();
+    if (folder.empty()) return;
+    if (!g.foldersLoaded) LoadFolders();
+    for (size_t i = 0; i < g.folders.size(); i++)
+        if (_stricmp(g.folders[i].c_str(), folder.c_str()) == 0) { StartScan(); return; }
+    g.folders.push_back(folder);
+    SaveFolders();
+    StartScan();
+}
+
+std::vector<AimFolder> AimPageFolders() {
+    if (!g.foldersLoaded) LoadFolders();
+    std::vector<AimFolder> out(g.folders.size());
+    for (size_t i = 0; i < g.folders.size(); i++) {
+        out[i].path = g.folders[i];
+        out[i].games = i < g.folderGames.size() ? g.folderGames[i] : 0;
+    }
+    return out;
+}
+
+void AimPageRemoveFolder(const std::string& path) {
+    for (size_t i = 0; i < g.folders.size(); i++)
+        if (_stricmp(g.folders[i].c_str(), path.c_str()) == 0) {
+            g.folders.erase(g.folders.begin() + i);
+            if (i < g.folderFound.size()) g.folderFound.erase(g.folderFound.begin() + i);
+            break;
+        }
+    SaveFolders();
+    Reload();
+}
+
+void AimPageRescan() { StartScan(); }
+
+bool AimPageScanning(int* done, int* total) {
+    *done = s_scan.done; *total = s_scan.total;
+    return s_scan.running;
+}
+
 // Every frame, whatever the page (review 2026-11-24): a key changed on the Keyboard & mouse
 // page while playing reaches the pad, which reloads it within a second.
 void AimPageTick() {
+    TakeScan();
     if (!XeniaPlayBusy()) return;
     const PlayJobView v = XeniaPlayView();
     const uint64_t stamp = plat::FileStamp(ModelConfigPath());
@@ -453,7 +696,7 @@ void DrawAimPageWin(float w, float h, int& tab) {
     if ((g.lastJob == PLAYJOB_STARTING || g.lastJob == PLAYJOB_WAITING || g.lastJob == PLAYJOB_PLAYING) &&
         (v.state == PLAYJOB_ENDED || v.state == PLAYJOB_FAILED)) Reload();
     g.lastJob = v.state;
-    if (plat::FileStamp(plat::WorkFile("camera_addresses.txt")) != g.camStamp) RefreshStatuses();
+    if (CameraFilesStamp() != g.camStamp) RefreshStatuses();
 
     Txt(g_fontGTitle, 30.0f, 40.0f, 100.0f, kTxt, L4("Visée directe dans Xenia", "Direct aim in Xenia", "Apuntado directo en Xenia", "Mira direta no Xenia"));
     Txt(g_fontGBody, 17.0f, 40.0f, 140.0f, kTxt2,

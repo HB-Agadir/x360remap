@@ -14,10 +14,14 @@ bool ReadPcPad(PcPadRaw& out) {
         out = PcPadRaw();
         if ((LONG)(GetTickCount() - s_nextLook) < 0) return false;
         s_nextLook = GetTickCount() + 2000;   // looking up is slow: every 2 s at most
+        // A USB controller first, an Xbox controller (045E) only when it is the only one:
+        // with both plugged in, winmm often lists the Xbox one first (HB 2026-12-12).
+        for (int pass = 0; pass < 2 && s_joy < 0; pass++)
         for (UINT j = 0; j < 16 && s_joy < 0; j++) {
             JOYINFOEX probe = { sizeof(probe), JOY_RETURNALL };
             if (joyGetPosEx(j, &probe) != JOYERR_NOERROR) continue;
             if (joyGetDevCapsW(j, &s_caps, sizeof(s_caps)) != JOYERR_NOERROR) continue;
+            if (pass == 0 && s_caps.wMid == 0x045E) continue;
             s_joy = (int)j;
             s_id = PcPadRaw();
             s_id.vid = s_caps.wMid; s_id.pid = s_caps.wPid;

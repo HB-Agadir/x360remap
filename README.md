@@ -24,43 +24,39 @@ A fork of [hiddriver360](https://github.com/EinTim23/hiddriver360) by EinTim23.
 
 ---
 
-## What's in 1.4.2 (preview)
+## What's in 1.4.3 (preview)
 
-- **Works on a fresh install, on any drive:** hard drive, external drive or USB
-  stick, any folder. Start the Studio from Aurora or straight from the file
-  browser. Mouse and keyboard work in the Studio on every console.
-- **Front USB ports without replug, by default** (Slim): devices plugged in at
-  power-on come back by themselves about 40 s after boot.
-- **In-game display without flicker** (drawn by the GPU), and console info your
-  way: pick the items, row or column, any corner.
-- **Controllers:** original Xbox 360 and USB controllers, turbo and macros per
-  game, players separate or merged. The whole Studio works with a controller.
-- **Every remap asks first** (Confirm / Cancel), and a **Send a report** button
-  on the console and in the Windows Studio (nothing sent without your OK).
-- **How it works rebuilt** in 5 topics, game profiles explained, new animated
-  Xbox 360 style look.
+- **Games page as large covers** on the console: each game has its own page with direct aim,
+  keys, turbo and macros, and mouse settings.
+- **Devices plugged in at power-on** come back by themselves after about 40 s, on any port.
+  Only the ports that hold a controller, keyboard or mouse are restarted.
+- **Swap players** with Win+Shift+S, and keyboard + mouse dongles play as one player.
+- **Shared camera lines:** if you agree, the direct aim lines you find help other players.
+  A line is confirmed once 5 different players have it.
+- **Studio for Windows** redesigned, with an installer, your Aurora library and the Studio's cover.
+- **Illustrated guide** in English and Brazilian Portuguese.
 
-Full notes: [docs/RELEASE_1.4.2-pre.md](docs/RELEASE_1.4.2-pre.md) ·
-Previous: [docs/RELEASE_1.4.1-pre.md](docs/RELEASE_1.4.1-pre.md) ·
+Full notes: [docs/RELEASE_1.4.3.md](docs/RELEASE_1.4.3.md) ·
+Previous: [docs/RELEASE_1.4.2-pre.md](docs/RELEASE_1.4.2-pre.md) ·
 What's next: [ROADMAP.md](ROADMAP.md)
 
 | | |
 |---|---|
-| ![Keyboard & mouse](docs/media/studio_keyboard_mouse.webp) | ![Game profiles](docs/media/studio_game_profiles.webp) |
-| ![Controller](docs/media/studio_controller.webp) | ![In-game display](docs/media/studio_ingame_display.webp) |
-| ![Console info options](docs/media/studio_console_info_options.webp) | ![How it works](docs/media/studio_how_it_works.png) |
+| ![Keyboard and mouse](docs/guide/img/remap_en.webp) | ![Games](docs/guide/img/games_en.webp) |
+| ![The page of one game](docs/guide/img/game_en.webp) | ![In-game display](docs/media/studio_ingame_display.webp) |
 
 ---
 
 ## Install
 
-Download `X360Remap_1.4.2-pre_console.zip` from the
+Download `X360Remap_1.4.3_console.zip` from the
 [releases](https://github.com/HB-Agadir/X360Remap/releases). It contains:
 
 ```
 X360Remap.xex                       -> the plugin
 X360RemapStudio\X360RemapStudio.xex -> the app (keep it in its folder)
-X360Remap_Guide.html                -> the guide, in English and Arabic
+X360Remap_Guide.html                -> the guide, in English and Brazilian Portuguese
+Aurora_cover\                       -> the cover of the Studio in Aurora
 ```
 
 1. Copy `X360Remap.xex` and the `X360RemapStudio` folder to your console:
@@ -74,11 +70,11 @@ X360Remap_Guide.html                -> the guide, in English and Arabic
    ```
    (Keep the paths your own setup already uses for xbdm.)
 3. Start the Studio from Aurora, or straight from the file browser.
-4. Reboot the console. On the front ports of a Slim, devices plugged in at
-   power-on come back by themselves after about 40 s; on other ports, replug
-   them once Aurora is on screen.
+4. Reboot the console. Devices plugged in at power-on come back by
+   themselves after about 40 s. Behind a USB hub, replug them once Aurora is on screen.
 
-Easier: the Windows Studio (`X360RemapStudio-1.4.2-pre-win64.zip`) does the
+Easier: the Windows Studio (`X360RemapStudio-1.4.3-x64.msi`, or the
+`-win64.zip` without installing) does the
 whole install from your PC (*File > Install X360Remap on the console*).
 
 Both files are required. With the plugin alone, default controls work but the

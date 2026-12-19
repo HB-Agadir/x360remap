@@ -31,6 +31,7 @@ struct CamCandidate {
 	uint8_t  hits;        // signed tests passed
 	uint8_t  persistent;  // 1 = a value written here is kept by the game
 	uint8_t  followers;   // other candidates that followed a write here (master test)
+	uint8_t  springs;     // 1 = went back by itself after a push (keep test): ranked last, not dropped
 	float    minSeen;     // smallest / biggest value read during the whole search (unit guess)
 	float    maxSeen;
 };
@@ -88,6 +89,11 @@ const unsigned int CAM_KEEP_PUSH_MS = 220;
 const unsigned int CAM_KEEP_REST_MS = 1500;
 size_t CamFilterKeeps(CamCandidate* c, size_t n, const float* pushed, const float* settled, int expect,
                       const CamLearnLimits& lim);
+// Same rule, but nothing is dropped (A3, 2026-12-07): a value that fails gets springs = 1
+// and CamRank puts it last. Many games recentre the view by themselves (vertical
+// back to the horizon): dropping those emptied the search. Returns how many passed.
+size_t CamMarkKeeps(CamCandidate* c, size_t n, const float* pushed, const float* settled, int expect,
+                    const CamLearnLimits& lim);
 
 // Persistence test: the plugin wrote 'written' (= value + firstDelta) and
 // read 'readBack' a few frames later with the stick centred. true if the game

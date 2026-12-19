@@ -134,6 +134,10 @@ NetISO recorder (other project, 2026-11-03): Ctrl + HID 0x35 makes the plugin cr
   it in Aurora; it adds `\X360RemapStudio` (Hdd1, depth 2, "Applications") to
   `Config.ScanPaths` if missing, then offers to restart Aurora. Aurora's
   databases are never written from the PC.
+- **The Studio's cover in Aurora (HB 2026-12-17)**: when the user asks, Windows READS
+  `/Game/Data/Databases/content.db` and WRITES
+  `/Game/Data/GameData/<title>_<id>/GC<title>.asset` of the `X360RemapStudio` item(s) only,
+  the previous file kept as `.bak`.
 - **Reboot**: Windows may send `magicboot cold` to xbdm (TCP 730), only after
   the user's yes; then it waits for a new `X360Remap_plugin.log`.
 - **Plugin file (HB 2026-10-26: plugin at the root, Studio in the folder)**:

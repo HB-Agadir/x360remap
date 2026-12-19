@@ -186,6 +186,7 @@
     <ClCompile Include="ui_glossy.cpp" />
     <ClCompile Include="overlay_preview.cpp" />
     <ClCompile Include="aurora_library.cpp" />
+    <ClCompile Include="console_art.cpp" />
     <ClCompile Include="glossy_assets.cpp" />
     <ClCompile Include="font_data_barlow.cpp" />
     <ClCompile Include="image_data_manette.cpp" />
@@ -220,6 +221,9 @@
     </ClCompile>
     <ClCompile Include="..\X360Remap\camera_learn.cpp">
       <ObjectFileName>$(IntDir)camera_learn_app.obj</ObjectFileName>
+    </ClCompile>
+    <ClCompile Include="..\X360Remap\camera_known.cpp">
+      <ObjectFileName>$(IntDir)camera_known_app.obj</ObjectFileName>
     </ClCompile>
     <ClCompile Include="..\X360Remap\mouse_calibration.cpp">
       <ObjectFileName>$(IntDir)mouse_calibration_app.obj</ObjectFileName>

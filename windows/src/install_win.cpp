@@ -5,6 +5,8 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "../../application/aurora_library.h"
+
 const char* const kPluginDashPath = "Hdd:\\X360Remap.xex";
 const char* const kAuroraScriptPath = "/Game/User/Scripts/Utility/X360Remap Setup/Main.lua";
 
@@ -23,8 +25,12 @@ std::string DriveOf(const std::string& dir) {
     return p == std::string::npos ? dir : dir.substr(0, p);
 }
 
-// "HDD:\a\b.xex" (PdLocalPath form) -> "/Hdd1/a/b.xex"
-std::string FtpFromLocal(const std::string& drive, const std::string& local) {
+// "HDD:\a\b.xex" (PdLocalPath form) -> "/Hdd1/a/b.xex"; "Usb:\..." -> "/Usb0/...".
+// The drive is the one the path names, not the Studio's: launch.ini on the hard
+// drive may load a plugin from the USB stick (HB's console, 2026-12-12).
+std::string FtpFromLocal(const std::string& studioDrive, const std::string& local) {
+    const std::string l = Lower(local.substr(0, 4));
+    const std::string drive = l == "usb:" ? "/Usb0" : l == "hdd:" ? "/Hdd1" : studioDrive;
     std::string rest = local.size() > 4 ? local.substr(4) : std::string();
     for (size_t i = 0; i < rest.size(); i++) if (rest[i] == '\\') rest[i] = '/';
     if (rest.empty() || rest[0] != '/') rest = "/" + rest;
@@ -71,6 +77,15 @@ bool ParseKeyValue(const std::string& raw, std::string& key, std::string& value)
 }  // namespace
 
 std::string PluginFtpPath(const std::string& studioDir) { return DriveOf(studioDir) + "/X360Remap.xex"; }
+
+std::string PluginDashPath(const std::string& studioDir) {
+    return Lower(DriveOf(studioDir)) == "/usb0" ? "Usb:\\X360Remap.xex" : kPluginDashPath;
+}
+
+std::string AuroraDeviceName(const std::string& studioDir) {
+    const std::string d = DriveOf(studioDir);
+    return d.size() > 1 ? d.substr(1) : "Hdd1";   // "/Usb0" -> "Usb0", Aurora's MountedDevices name
+}
 
 bool ProposeLaunchIniFix(const std::string& ini, const std::string& currentValue, const std::string& newValue,
                          std::string& oldLine, std::string& newLine, std::string& fixedIni) {
@@ -145,14 +160,18 @@ bool CheckInstall(FtpClient& ftp, const std::string& studioDir, InstallCheck& ou
     if (!ftp.ListNames(studioDir, names, err)) return false;
     out.studioAppPresent = HasName(names, "X360RemapStudio.xex");
 
-    // Same places as the console Studio (application/main.cpp).
+    // Same places as the console Studio (application/main.cpp), on the Studio's drive, then
+    // on the hard drive: a Studio on the USB stick usually keeps launch.ini on the hard drive.
     const char* inis[] = { "/launch.ini", "/DashLaunch/launch.ini" };
-    for (size_t i = 0; i < 2 && !out.iniFound; i++) {
-        bool found = false;
-        std::string text;
-        if (!ftp.Download(drive + inis[i], text, found, err)) return false;
-        if (found && !text.empty()) { out.iniFound = true; out.iniFtpPath = drive + inis[i]; out.iniText = text; }
-    }
+    std::vector<std::string> iniDrives(1, drive);
+    if (Lower(drive) != "/hdd1") iniDrives.push_back("/Hdd1");
+    for (size_t d = 0; d < iniDrives.size() && !out.iniFound; d++)
+        for (size_t i = 0; i < 2 && !out.iniFound; i++) {
+            bool found = false;
+            std::string text;
+            if (!ftp.Download(iniDrives[d] + inis[i], text, found, err)) return false;
+            if (found && !text.empty()) { out.iniFound = true; out.iniFtpPath = iniDrives[d] + inis[i]; out.iniText = text; }
+        }
 
     bool listError = false;
     struct Exists {
@@ -185,10 +204,11 @@ bool CheckInstall(FtpClient& ftp, const std::string& studioDir, InstallCheck& ou
 
     // Offer the line only once the plugin is at the root of the drive, and
     // only when launch.ini does not already point there.
+    const std::string dashPath = PluginDashPath(studioDir);
     if (out.iniFound && out.pluginPresent &&
-        Lower(out.diag.pluginPath) != Lower(kPluginDashPath))
+        Lower(out.diag.pluginPath) != Lower(dashPath))
     {
-        out.fixOffered = ProposeLaunchIniFix(out.iniText, out.diag.pluginPath, kPluginDashPath,
+        out.fixOffered = ProposeLaunchIniFix(out.iniText, out.diag.pluginPath, dashPath,
                                              out.fixOldLine, out.fixNewLine, out.fixedIni);
         // No X360Remap line to change and no free slot: another plugin would
         // have to go, and that is the user's choice, never the app's.
@@ -210,7 +230,7 @@ SafeWriteOutcome WriteLaunchIni(FtpClient& ftp, const std::string& iniFtpPath, c
     return SafeWriteAt(ftp, iniFtpPath, fixedIni, true, expected, false);
 }
 
-std::string AuroraSetupScript() {
+std::string AuroraSetupScript(const std::string& deviceName) {
     // Plain ASCII, like every Aurora script. The insert takes the hard drive's
     // id from Aurora's own list of devices, and does nothing if the path is
     // already there.
@@ -228,7 +248,7 @@ std::string AuroraSetupScript() {
         "\tend\n"
         "\tif not found then\n"
         "\t\tSql.Execute(\"INSERT INTO Config.ScanPaths (Path, DeviceId, Depth, ScriptData, OptionsFlag) "
-        "SELECT '\\\\X360RemapStudio', DeviceId, 2, 'Applications', 1 FROM MountedDevices WHERE DeviceName = 'Hdd1'\")\n"
+        "SELECT '\\\\X360RemapStudio', DeviceId, 2, 'Applications', 1 FROM MountedDevices WHERE DeviceName = '" + deviceName + "'\")\n"
         "\tend\n"
         "\tlocal answer = Script.ShowMessageBox(\"X360Remap Setup\", \"X360Remap Studio is now in your applications. "
         "Restart Aurora to see it?\", \"Yes\", \"No\")\n"
@@ -238,15 +258,30 @@ std::string AuroraSetupScript() {
         "end\n";
 }
 
-bool InstallAuroraScript(FtpClient& ftp, std::string& err) {
+bool InstallAuroraScript(FtpClient& ftp, const std::string& studioDir, std::string& err) {
     // The one write in Aurora's folder (CONTRACT.md "Outside the folder"):
     // this fixed path only, after the user asked for it.
     const char* dirs[] = { "/Game/User", "/Game/User/Scripts", "/Game/User/Scripts/Utility", "/Game/User/Scripts/Utility/X360Remap Setup" };
     for (size_t i = 0; i < 4; i++)
         if (!ftp.MakeDir(dirs[i], err)) return false;
-    const SafeWriteOutcome o = SafeWriteAt(ftp, kAuroraScriptPath, AuroraSetupScript(), false, std::string(), true);
+    const SafeWriteOutcome o = SafeWriteAt(ftp, kAuroraScriptPath, AuroraSetupScript(AuroraDeviceName(studioDir)), false, std::string(), true);
     if (o.result == SAFE_ERROR) { err = o.err; return false; }
     return true;
+}
+
+int InstallStudioCover(FtpClient& ftp, const std::string& asset, std::string& err) {
+    std::string db;
+    bool found = false;
+    if (!ftp.Download("/Game/Data/Databases/content.db", db, found, err)) return -1;
+    std::vector<AuroraItem> items;
+    if (found) ReadAuroraItems((const unsigned char*)db.data(), db.size(), "X360RemapStudio", items);
+    for (size_t i = 0; i < items.size(); i++) {
+        char path[96];
+        sprintf(path, "/Game/Data/GameData/%08X_%08X/GC%08X.asset", (unsigned)items[i].titleId, (unsigned)items[i].id, (unsigned)items[i].titleId);
+        const SafeWriteOutcome o = SafeWriteAt(ftp, path, asset, false, std::string(), true);
+        if (o.result == SAFE_ERROR) { err = o.err; return -1; }
+    }
+    return (int)items.size();
 }
 
 bool DownloadStudioSettings(FtpClient& ftp, const std::string& studioDir,

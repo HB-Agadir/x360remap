@@ -153,6 +153,10 @@ bool ReadPadMacrosForGame(uint16_t vid, uint16_t pid, uint32_t titleId, PadMacro
 bool ReadPadMacrosForGame(uint16_t vid, uint16_t pid, uint32_t titleId, PadMacro* out, int* count, const char* configPath);
 bool ApplyPadMacrosForGame(uint16_t vid, uint16_t pid, uint32_t titleId, const PadMacro* macros, int count);
 bool ApplyPadMacrosForGame(uint16_t vid, uint16_t pid, uint32_t titleId, const PadMacro* macros, int count, const char* configPath);
+// A USB controller the console has not written yet, set up from the PC (2026-12-12): writes
+// its entry with these axes (usage + output field, as the plugin writes them), so
+// ApplyPadButtons / ApplyPadStick work as for any pad. An entry that has axes is kept.
+bool CreatePadEntry(uint16_t vid, uint16_t pid, const HidAxisMapEntry* axes, int count, const char* configPath);
 bool ApplyPadStick(uint16_t vid, uint16_t pid, bool invertRY, int deadzone);
 bool ApplyPadStick(uint16_t vid, uint16_t pid, bool invertRY, int deadzone, const char* configPath);
 

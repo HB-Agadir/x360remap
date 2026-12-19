@@ -301,6 +301,27 @@ static void TestKeepFilterRules() {
     CHECK(CamFilterKeeps(&w, 1, &p2, &s2, -1, lim) == 1);
 }
 
+// A3 (2026-12-07): the keep test only marks, CamRank puts what went back last.
+static void TestKeepMarksAndRanksLast() {
+    std::printf("TestKeepMarksAndRanksLast\n");
+    const CamLearnLimits lim = CamDefaultLimits();
+    CamCandidate c[3]; std::memset(c, 0, sizeof(c));
+    for (int i = 0; i < 3; i++) { c[i].addr = 0x82000000u + 4u * (uint32_t)i; c[i].sign = 1; c[i].firstDelta = 10.0f; c[i].last = 100.0f; c[i].hits = 3; }
+    c[0].persistent = 1;   // the best by the old rules, but it goes back by itself
+    const float pushed[3]  = { 110.0f, 110.0f, 110.0f };
+    const float settled[3] = { 101.0f, 110.0f, 112.0f };
+    CHECK(CamMarkKeeps(c, 3, pushed, settled, +1, lim) == 2);
+    CHECK(c[0].springs == 1 && c[1].springs == 0 && c[2].springs == 0);
+    CHECK(c[1].last == 110.0f && c[0].last == 100.0f);   // survivors updated, the other untouched
+    CamRank(c, 3);
+    CHECK(c[2].addr == 0x82000000u);                     // kept, but last
+    // all of them went back (vertical recentred to the horizon): none is lost
+    CamCandidate v[2]; std::memset(v, 0, sizeof(v));
+    for (int i = 0; i < 2; i++) { v[i].sign = 1; v[i].last = 0.0f; }
+    const float vp[2] = { 10.0f, 12.0f }, vs[2] = { 0.0f, 0.5f };
+    CHECK(CamMarkKeeps(v, 2, vp, vs, +1, lim) == 0 && v[0].springs == 1 && v[1].springs == 1);
+}
+
 static void TestLineRoundTrip() {
     std::printf("TestLineRoundTrip\n");
     LearnedCamera e; std::memset(&e, 0, sizeof(e));
@@ -696,6 +717,7 @@ int main() {
     TestPitchFromNeighbours();
     TestKeepDropsSpringBack();
     TestKeepFilterRules();
+    TestKeepMarksAndRanksLast();
     TestLineRoundTrip();
     TestApplyMouseMatchesCod();
     TestPeSections();

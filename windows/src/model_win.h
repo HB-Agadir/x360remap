@@ -30,7 +30,11 @@ void ModelSetTab(int tab);
 void ModelOpenPad(int index);   // --open=pad: the first USB controller of the console
 void ModelDemoReport(const char* line);   // --open=report-demo: the console problem report page
 void ModelDemoQuit(int stage);
+void ModelDemoPortMap();                 // --open=portmap-demo
 void ModelDemoHowTo(int topic);           // --open=howto-console0..4: the console How it works page            // --open=quit-demo / quit-ask-demo: the console Quit button / question
+void ModelGamesOpenDemo();   // --open=games-open: the game in front opens (screenshots)
+void ModelGamesFoldersDemo();   // --open=games-folders: the game folders panel (screenshots)
+void ModelGamesCoversDemo();    // --open=games-covers: the XboxUnity cover picker (screenshots)
 void ModelSelectGame(uint32_t titleId);
 void ModelSkipSplash();
 // A gaming keypad with a known layout is among the console's devices: its
@@ -50,6 +54,7 @@ void ModelAnswerPcDevice(uint16_t vid, uint16_t pid, char kind, bool same);
 void ModelRescanPcDevices();    // a device was plugged or unplugged
 // Background picture of the pages, to continue it around the 16:9 canvas.
 void* ModelBackgroundTexture();
+bool ModelPadViewOpen();   // the controller view replaces the keyboard & mouse page
 bool ModelCapturing();      // a key capture is waiting for a key press
 
 struct ModelDevice {

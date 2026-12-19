@@ -51,6 +51,32 @@ int main() {
     real->len = 5000;
     assert(LiCopy(real, out, sizeof(out)) == 0);
 
+    // Log ring: not wrapped, wrapped (cut first line dropped), missing.
+    char ring[16];
+    memcpy(ring, "a\nbb\n", 5);
+    real->logTail = ring; real->logTailSize = sizeof(ring); real->logTailPos = 5;
+    assert(LiCopyTail(real) == "a\nbb\n");
+    memcpy(ring, "ne4\nline5\nXXline", 16);   // positions 0-15 after 26 bytes: start = 26 % 16 = 10
+    real->logTailPos = 26;
+    assert(LiCopyTail(real) == "line5\n");   // "XXline" + "ne4\nline5\n", cut line dropped
+    real->logTail = 0;
+    assert(LiCopyTail(real).empty());
+    assert(LiCopyTail(0).empty());
+
+    // Key queue (R4): none on an older plugin, new presses only, the oldest dropped past 32.
+    uint16_t keys[40];
+    uint32_t last = 0;
+    assert(LiTakeKeys(real, last, keys, 40) == -1);
+    real->keyMagic = kKeyMagic;
+    assert(LiTakeKeys(real, last, keys, 40) == 0);
+    real->keyRing[0] = 0x0204; real->keyRing[1] = 0x0005; real->keyCount = 2;
+    assert(LiTakeKeys(real, last, keys, 40) == 2 && keys[0] == 0x0204 && keys[1] == 0x0005 && last == 2);
+    assert(LiTakeKeys(real, last, keys, 40) == 0);
+    real->keyCount = 50;   // 48 more came in: only the last 32 are still there
+    assert(LiTakeKeys(real, last, keys, 40) == 32 && last == 50);
+    real->keyCount = 53;
+    assert(LiTakeKeys(real, last, keys, 2) == 2 && last == 52 && LiTakeKeys(real, last, keys, 2) == 1);
+
     printf("test_live_input: all passed\n");
     return 0;
 }

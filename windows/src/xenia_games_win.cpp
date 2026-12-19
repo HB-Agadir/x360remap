@@ -141,15 +141,45 @@ uint32_t TitleIdFromXex(const uint8_t* d, size_t n) {
     return 0;
 }
 
-uint32_t TitleIdFromFile(const std::string& path) {
+bool StfsGameInfo(const uint8_t* d, size_t n, uint32_t* titleId, std::string* name) {
+    if (!d || n < 0x411 + 0x100) return false;
+    if (memcmp(d, "LIVE", 4) != 0 && memcmp(d, "PIRS", 4) != 0 && memcmp(d, "CON ", 4) != 0) return false;
+    const uint32_t type = Be32(d + 0x344);
+    if (type != 0x7000 && type != 0xD0000) return false;   // Games on Demand, Xbox Live Arcade
+    *titleId = Be32(d + 0x360);
+    std::wstring w;
+    for (size_t i = 0; i < 0x80; i++) {
+        const wchar_t c = (wchar_t)((d[0x411 + i * 2] << 8) | d[0x411 + i * 2 + 1]);
+        if (!c) break;
+        w += c;
+    }
+    name->clear();
+    if (!w.empty()) {
+        const int k = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+        name->resize(k > 0 ? k : 0);
+        if (k > 0) WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), &(*name)[0], k, nullptr, nullptr);
+    }
+    return true;
+}
+
+namespace {
+// Title ID, and the package's own name when it has one (GOD / XBLA).
+uint32_t ReadGameFile(const std::string& path, std::string* name) {
     FILE* f = _wfopen(XeniaWide(path).c_str(), L"rb");
     if (!f) return 0;
     std::vector<uint8_t> head(0x10000);
     const size_t n = fread(head.data(), 1, head.size(), f);
-    const uint32_t id = n >= 4 && memcmp(head.data(), "XEX2", 4) == 0 ? TitleIdFromXex(head.data(), n) : IsoTitleId(f);
+    uint32_t id = 0;
+    std::string pkgName;
+    if (n >= 4 && memcmp(head.data(), "XEX2", 4) == 0) id = TitleIdFromXex(head.data(), n);
+    else if (StfsGameInfo(head.data(), n, &id, &pkgName)) { if (name) *name = pkgName; }
+    else id = IsoTitleId(f);
     fclose(f);
     return id;
 }
+}  // namespace
+
+uint32_t TitleIdFromFile(const std::string& path) { return ReadGameFile(path, nullptr); }
 
 XeniaKind XeniaKindOf(const std::string& exePath) {
     std::string name = exePath.substr(FolderOf(exePath).size());
@@ -191,4 +221,97 @@ std::vector<XeniaGame> LoadXeniaGames(const std::string& exePath) {
     std::vector<XeniaGame> games = ParseRecentToml(text);
     for (size_t i = 0; i < games.size(); i++) games[i].titleId = TitleIdFromFile(games[i].path);
     return games;
+}
+
+std::string GameNameFromPath(const std::string& path) {
+    std::string file = path.substr(FolderOf(path).size());
+    std::string lower = file;
+    for (size_t i = 0; i < lower.size(); i++) lower[i] = (char)tolower((unsigned char)lower[i]);
+    if (lower == "default.xex") {   // an extracted game: named after its folder
+        const std::string dir = FolderOf(path);
+        return dir.size() > 1 ? GameNameFromPath(dir.substr(0, dir.size() - 1) + ".x") : file;
+    }
+    const size_t dot = file.find_last_of('.');
+    return dot == std::string::npos ? file : file.substr(0, dot);
+}
+
+namespace {
+std::string Utf8Of(const wchar_t* w) {
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
+    std::string s(n > 1 ? n - 1 : 0, '\0');
+    if (n > 1) WideCharToMultiByte(CP_UTF8, 0, w, -1, &s[0], n, nullptr, nullptr);
+    return s;
+}
+void ScanInto(const std::wstring& dir, int depth, std::vector<std::string>& out) {
+    // An extracted game is its folder: its default.xex alone, nothing else inside (other .xex, DLC).
+    const std::wstring def = dir + L"\\default.xex";
+    const DWORD da = GetFileAttributesW(def.c_str());
+    if (da != INVALID_FILE_ATTRIBUTES && !(da & FILE_ATTRIBUTE_DIRECTORY)) { out.push_back(Utf8Of(def.c_str())); return; }
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        const std::wstring name = fd.cFileName;
+        if (name == L"." || name == L"..") continue;
+        const std::wstring full = dir + L"\\" + name;
+        const size_t dot = name.find_last_of(L'.');
+        const std::wstring ext = dot == std::wstring::npos ? L"" : name.substr(dot);
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            // a GOD's <header>.data folder holds only its data blocks
+            // 8 levels: a console Content tree (<game>\\Content\\0000000000000000\\<Title ID>\\000D0000) sits 5 deep
+            if (depth < 8 && _wcsicmp(ext.c_str(), L".data") != 0) ScanInto(full, depth + 1, out);
+            continue;
+        }
+        const bool iso = _wcsicmp(ext.c_str(), L".iso") == 0, xex = _wcsicmp(ext.c_str(), L".xex") == 0;
+        const bool pkg = ext.empty() && depth >= 2;   // GOD / XBLA header: no extension, in <Title ID>\<type>
+        if (!iso && !xex && !pkg) continue;
+        out.push_back(Utf8Of(full.c_str()));
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+}
+}  // namespace
+
+// shortcut: reads every file's header on each scan (fine for a few hundred games), cache by path if it gets slow.
+std::vector<std::string> ListGameFiles(const std::string& dir) {
+    std::vector<std::string> out;
+    if (!dir.empty()) ScanInto(XeniaWide(dir), 0, out);
+    return out;
+}
+
+bool ReadGameEntry(const std::string& path, XeniaGame* g) {
+    const size_t slash = path.find_last_of("\\/");
+    const std::string file = slash == std::string::npos ? path : path.substr(slash + 1);
+    const bool pkg = file.find('.') == std::string::npos;   // GOD / XBLA header (ListGameFiles took it for one)
+    std::string pkgName;
+    g->path = path;
+    g->titleId = ReadGameFile(path, &pkgName);
+    if (pkg && !g->titleId) return false;   // not a game package (saved game, profile, DLC)
+    g->name = !pkgName.empty() ? pkgName : GameNameFromPath(path);
+    return true;
+}
+
+std::vector<XeniaGame> ScanGameFolder(const std::string& dir) {
+    std::vector<XeniaGame> out;
+    const std::vector<std::string> files = ListGameFiles(dir);
+    for (size_t i = 0; i < files.size(); i++) {
+        XeniaGame g;
+        if (ReadGameEntry(files[i], &g)) out.push_back(g);
+    }
+    return out;
+}
+
+bool XeniaGameInTitle(const std::string& title, float* fps) {
+    const size_t t = title.find("| [");
+    if (t == std::string::npos || title.size() < t + 11) return false;
+    for (size_t i = t + 3; i < t + 11; i++)
+        if (!isxdigit((unsigned char)title[i])) return false;
+    *fps = -1.0f;
+    const size_t e = title.find(" FPS", t);
+    if (e == std::string::npos) return true;
+    const size_t b = title.rfind("| ", e);
+    if (b == std::string::npos || b < t + 3) return true;
+    char* end = nullptr;
+    const double v = strtod(title.c_str() + b + 2, &end);
+    if (end == title.c_str() + e && v >= 0.0) *fps = (float)v;
+    return true;
 }

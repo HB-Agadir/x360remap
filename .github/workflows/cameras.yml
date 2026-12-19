@@ -1,0 +1,21 @@
+name: Shared camera lines
+# Once a day: the direct aim lines players shared, written in cameras/ (see cameras.mjs).
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  cameras:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: node .github/scripts/cameras.mjs
+      - run: |
+          git add cameras
+          git diff --cached --quiet && exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Shared camera lines: daily update"
+          git push

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cfloat>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -14,6 +15,7 @@
 #include "../../application/aurora_library.h"
 #include "../../application/config_writer.h"
 #include "../../application/donation_links.h"
+#include "../../application/console_art.h"
 #include "../../application/glossy_assets.h"
 #include "../../application/i18n.h"
 #include "../../application/overlay_preview.h"
@@ -30,6 +32,10 @@
 #include "../../stb/stb_image.h"
 
 #include "aim_page_win.h"
+#include "covers_win.h"
+#include "overlay_page_win.h"
+#include "games_page_win.h"
+#include "ui_kit_win.h"
 #include "welcome_win.h"
 #include "studio_flow_win.h"
 #include "guide_win.h"
@@ -37,16 +43,22 @@
 #include "pad_input_win.h"
 #include "key_capture_win.h"
 #include "platform_win.h"
+#include "ui_win.h"
 #include "sync.h"
 #include "win_i18n.h"
+#include "xenia_play_win.h"
+#include "game_tools_win.h"
+#include "shared_lines_job_win.h"
+#include "pc_overlay_win.h"
 
 // Same number as the plugin and the console Studio (CONTRACT.md, "Version").
-const char* const kWinAppVersion = "1.4.2-pre";
+const char* const kWinAppVersion = "1.4.3";
 
 namespace {
 
 ID3D11Device* g_device = nullptr;
 UiSkinTex     g_glossyTex[GA_COUNT];
+UiSkinTex     g_consoleArtTex[CONSOLE_ART_COUNT];
 int           g_tab = 0;
 bool          g_skipSplash = false;
 
@@ -535,6 +547,65 @@ uint16_t s_padVid[8], s_padPid[8];
 char     s_padIdText[8][24];
 char     s_padName[8][48];
 UiDeviceEntry s_padEntries[8];
+int      s_padPcOnly = -1;   // index of the controller plugged into this PC only, -1 = none
+
+// Guided stick capture of a new controller the SDL list does not know (2026-12-12): one axis
+// per step, caught from its HID reports when it moves (plat::PcPadAxisLive / PickMovedAxis).
+const char* const kAxStep[6][4] = {
+    { "1/6  Pousse le stick gauche \xC3\xA0 droite", "1/6  Push the left stick right", "1/6  Empuja el stick izquierdo a la derecha", "1/6  Empurre o anal\xC3\xB3gico esquerdo para a direita" },
+    { "2/6  Pousse le stick gauche vers le haut", "2/6  Push the left stick up", "2/6  Empuja el stick izquierdo hacia arriba", "2/6  Empurre o anal\xC3\xB3gico esquerdo para cima" },
+    { "3/6  Pousse le stick droit \xC3\xA0 droite", "3/6  Push the right stick right", "3/6  Empuja el stick derecho a la derecha", "3/6  Empurre o anal\xC3\xB3gico direito para a direita" },
+    { "4/6  Pousse le stick droit vers le haut", "4/6  Push the right stick up", "4/6  Empuja el stick derecho hacia arriba", "4/6  Empurre o anal\xC3\xB3gico direito para cima" },
+    { "5/6  Appuie \xC3\xA0 fond sur la g\xC3\xA2" "chette gauche", "5/6  Pull the left trigger all the way", "5/6  Aprieta el gatillo izquierdo a fondo", "5/6  Aperte o gatilho esquerdo at\xC3\xA9 o fim" },
+    { "6/6  Appuie \xC3\xA0 fond sur la g\xC3\xA2" "chette droite", "6/6  Pull the right trigger all the way", "6/6  Aprieta el gatillo derecho a fondo", "6/6  Aperte o gatilho direito at\xC3\xA9 o fim" },
+};
+// Output field of each step (LX = x, LY = y, RX = z, RY = rz, LT = rx, RT = ry).
+int16_t ButtonsReport::* const kAxField[6] = { &ButtonsReport::x, &ButtonsReport::y, &ButtonsReport::z,
+                                               &ButtonsReport::rz, &ButtonsReport::rx, &ButtonsReport::ry };
+int s_axStep = -1;                       // -1 = not capturing
+bool s_axRelease = false;                // an axis was caught: wait for it to come back
+uint16_t s_axHeld = 0, s_axVid = 0, s_axPid = 0;
+std::vector<plat::PcAxisValue> s_axBase;
+std::vector<uint16_t> s_axTaken;
+HidAxisMapEntry s_axes[6];
+int s_axN = 0;                           // axes caught for s_axVid:s_axPid
+
+void AxCaptureStop() { s_axStep = -1; plat::PcPadAxisClose(); }
+
+void AxCaptureTick() {
+    if (s_axStep < 0) return;
+    std::vector<plat::PcAxisValue> now;
+    if (!plat::PcPadAxisLive(s_axVid, s_axPid, now)) {
+        AxCaptureStop();
+        plat::Toast("%s", L4("Manette introuvable sur ce PC", "Controller not found on this PC", "Mando no encontrado en este PC", "Controle n\xC3\xA3o encontrado neste PC"));
+        return;
+    }
+    if (s_axBase.empty()) { s_axBase = now; return; }
+    if (s_axRelease) {   // next step once the caught axis is back near where it started
+        for (size_t i = 0; i < now.size(); i++)
+            for (size_t j = 0; j < s_axBase.size(); j++)
+                if (now[i].usage == s_axHeld && s_axBase[j].usage == s_axHeld && fabsf(now[i].v - s_axBase[j].v) < 0.2f) s_axRelease = false;
+        if (!s_axRelease) { s_axStep++; s_axBase = now; }
+    } else if (const uint16_t u = plat::PickMovedAxis(s_axBase, now, s_axTaken)) {
+        s_axes[s_axN].usage = u; s_axes[s_axN].field = kAxField[s_axStep]; s_axN++;
+        s_axTaken.push_back(u); s_axHeld = u; s_axRelease = true;
+    }
+    if (s_axStep >= 6) AxCaptureStop();
+}
+
+// The entry of a controller the console has not written yet, created before its first save:
+// the axes caught above, else the ones its HID descriptor gives (SDL list roles or defaults).
+bool EnsurePadEntryWin(GlossyPadModel& pm, uint16_t vid, uint16_t pid) {
+    if (!pm.newFromPc) return true;
+    HidAxisMapEntry axes[6];
+    const bool caught = s_axN > 0 && s_axVid == vid && s_axPid == pid;
+    const int n = caught ? s_axN : plat::PadEntryAxes(vid, pid, plat::PcPadAxisUsages(vid, pid), axes);
+    if (!CreatePadEntry(vid, pid, caught ? s_axes : axes, n, ModelConfigPath().c_str())) return false;
+    pm.hasEntry = pm.hasAxes = true;
+    pm.newFromPc = false;
+    plat::Log("pad %04X:%04X entry created from the PC (%d axes%s)", vid, pid, n, caught ? ", caught" : "");
+    return true;
+}
 
 // Original Xbox 360 controllers (kind "xbox" in the status, 2026-11-28) come first.
 void CollectPadsWin() {
@@ -565,6 +636,26 @@ void CollectPadsWin() {
         _snprintf(tmp, sizeof(tmp) - 1, "%.40s %d", s_padName[a], rank + 1);
         tmp[sizeof(tmp) - 1] = '\0';
         strcpy(s_padName[a], tmp);
+    }
+    // A USB controller plugged into this PC that the console does not list (2026-12-12): its own
+    // pill, so it can be set up from the PC. Xbox controllers (045E) are the console's own.
+    s_padPcOnly = -1;
+    PcPadRaw raw;
+    if (s_padCount < 8 && ReadPcPad(raw) && raw.vid != 0x045E) {
+        bool listed = false;
+        for (int n = 0; n < s_padCount; n++) listed = listed || (s_padVid[n] == raw.vid && s_padPid[n] == raw.pid);
+        if (!listed) {
+            const int n = s_padPcOnly = s_padCount++;
+            s_padVid[n] = raw.vid; s_padPid[n] = raw.pid;
+            _snprintf(s_padIdText[n], sizeof(s_padIdText[n]) - 1, "%04X:%04X PC", raw.vid, raw.pid);
+            s_padIdText[n][sizeof(s_padIdText[n]) - 1] = '\0';
+            _snprintf(s_padName[n], sizeof(s_padName[n]) - 1, "%s", raw.name.empty() ? Tr(STR_PAD_USB) : raw.name.c_str());
+            s_padName[n][sizeof(s_padName[n]) - 1] = '\0';
+            s_padEntries[n].name = s_padName[n];
+            s_padEntries[n].id = s_padIdText[n];
+            s_padEntries[n].active = true;
+            s_padEntries[n].xbox = false;
+        }
     }
     if (g_padWanted >= 0 && g_padWanted < s_padCount) { g_padView = g_padWanted; g_padWanted = -1; }
     if (g_padView >= s_padCount) g_padView = -1;   // unplugged: back to the keyboard & mouse page
@@ -624,7 +715,7 @@ void DrawPadPageWin(float w, float h) {
     const bool isXbox = IsXboxPadId(vid, pid);
     if ((vid != s_loadedVid || pid != s_loadedPid) && !s_keepGame) { pm.gameTitle = 0; pm.gameLabel = 0; }
     if (vid != s_loadedVid || pid != s_loadedPid || s_loadedGen != g_cfgGen || s_keepGame ||
-        (!isXbox && !(pm.hasEntry && pm.hasAxes) && now - s_lastLoad > 1.0)) {
+        (!isXbox && !(pm.hasEntry && pm.hasAxes) && !pm.newFromPc && now - s_lastLoad > 1.0)) {
         s_keepGame = false;
         static PadConfig pc;   // 8 KB: not on the stack
         ReadPadConfig(vid, pid, pc, ModelConfigPath().c_str());
@@ -677,7 +768,46 @@ void DrawPadPageWin(float w, float h) {
         pm.liveMask = live ? raw.buttons : 0;
     }
 
+    pm.newFromPc = !isXbox && !(pm.hasEntry && pm.hasAxes) && pm.hasLive;
+    if (s_axStep >= 0 && (s_axVid != vid || s_axPid != pid)) AxCaptureStop();
+    AxCaptureTick();
+    const bool unknown = pm.newFromPc && !FindKnownController(vid, pid);
+    const bool caught = s_axN > 0 && s_axVid == vid && s_axPid == pid;
+    pm.axisPrompt = s_axStep >= 0 ? L4(kAxStep[s_axStep][0], kAxStep[s_axStep][1], kAxStep[s_axStep][2], kAxStep[s_axStep][3]) : 0;
+    pm.axisButton = !unknown ? 0
+                  : s_axStep >= 0 ? L4("Passer cette \xC3\xA9tape", "Skip this step", "Saltar este paso", "Pular esta etapa")
+                  : caught ? L4("Sticks r\xC3\xA9gl\xC3\xA9s : refaire", "Sticks set: redo", "Sticks listos: rehacer", "Anal\xC3\xB3gicos prontos: refazer")
+                           : L4("R\xC3\xA9gler les sticks et g\xC3\xA2" "chettes", "Set up sticks and triggers", "Ajustar sticks y gatillos", "Ajustar anal\xC3\xB3gicos e gatilhos");
+
+    pm.shareButton = (!isXbox && pm.hasEntry && pm.hasAxes) ? L4("Copier pour GitHub", "Copy for GitHub", "Copiar para GitHub", "Copiar para o GitHub") : 0;
+
     DrawUiGlossyPad(pm, g_tab, w, h);
+
+    if (pm.reqShare) {   // one SDL line for the tester's GitHub issue, so the next release knows this pad
+        pm.reqShare = false;
+        LoadMappingsFromFile(ModelConfigPath());
+        ModelOwnWriteDone();
+        const HidDeviceMapping* m = FindMapping(vid, pid);
+        if (m && m->axisMapCount > 0) {
+            std::vector<uint16_t> present = plat::PcPadAxisUsages(vid, pid);
+            if (present.empty()) for (uint8_t i = 0; i < m->axisMapCount; i++) present.push_back(m->axisMap[i].usage);
+            const std::string line = plat::SdlMappingLine(vid, pid, s_padName[g_padView], pm.btnIdx, m->axisMap, m->axisMapCount, present);
+            ImGui::SetClipboardText(line.c_str());
+            plat::Toast("%s", L4("Copi\xC3\xA9 : colle-le dans ton ticket GitHub", "Copied: paste it in your GitHub issue",
+                                 "Copiado: p\xC3\xA9galo en tu ticket de GitHub", "Copiado: cole no seu ticket do GitHub"));
+        }
+    }
+
+    if (pm.reqAxisButton) {
+        pm.reqAxisButton = false;
+        if (s_axStep >= 0) {   // skip
+            s_axStep++; s_axRelease = false; s_axBase.clear();
+            if (s_axStep >= 6) AxCaptureStop();
+        } else {
+            s_axStep = 0; s_axRelease = false; s_axN = 0; s_axBase.clear(); s_axTaken.clear();
+            s_axVid = vid; s_axPid = pid;
+        }
+    }
 
     // Saved on the PC 1 s after the last change (one write per burst); Send takes it to the console.
     if (pm.reqSaveButtons) { pm.reqSaveButtons = false; s_saveButtonsAt = now; }
@@ -709,7 +839,7 @@ void DrawPadPageWin(float w, float h) {
     }
     if (s_saveButtonsAt > 0.0 && now - s_saveButtonsAt > 1.0) {
         s_saveButtonsAt = -1.0;
-        const bool ok = SavePadButtonsWin(pm, vid, pid);
+        const bool ok = EnsurePadEntryWin(pm, vid, pid) && SavePadButtonsWin(pm, vid, pid);
         ModelOwnWriteDone();
         s_loadedGen = g_cfgGen;   // our own write: keep the wizard / editor state
         plat::Log("pad %04X:%04X buttons %s", vid, pid, ok ? "saved" : "NOT saved");
@@ -717,7 +847,7 @@ void DrawPadPageWin(float w, float h) {
     }
     if (s_saveStickAt > 0.0 && now - s_saveStickAt > 1.0) {
         s_saveStickAt = -1.0;
-        const bool ok = ApplyPadStick(vid, pid, pm.invertRY, pm.deadzone, ModelConfigPath().c_str());
+        const bool ok = EnsurePadEntryWin(pm, vid, pid) && ApplyPadStick(vid, pid, pm.invertRY, pm.deadzone, ModelConfigPath().c_str());
         ModelOwnWriteDone();
         s_loadedGen = g_cfgGen;   // our own write: keep the wizard / editor state
         plat::Log("pad %04X:%04X stick %s", vid, pid, ok ? "saved" : "NOT saved");
@@ -748,18 +878,35 @@ void DrawMappingPage(float w, float h) {
     static std::vector<int> s_kbIdx, s_msIdx;
     struct Lists {
         static void Build(const std::vector<Device>& all, char kind, bool connected,
-                          std::vector<int>& idx, std::vector<UiDeviceEntry>& out, uint16_t& selVid, uint16_t& selPid) {
+                          std::vector<int>& idx, std::vector<UiDeviceEntry>& out, uint16_t& selVid, uint16_t& selPid,
+                          std::string& lastActive) {
             const bool hide = consync::ConsoleHasPlugged(kind);
             idx.clear(); out.clear();
-            for (size_t i = 0; i < all.size(); i++) {
-                const int plugged = consync::ConsolePlugged(kind, all[i].vid, all[i].pid);
-                const bool onPc = PcPresent(all[i].vid, all[i].pid) && PcAnswer(all[i].vid, all[i].pid, kind == 'k' ? 'K' : 'M') == 1;
-                if (hide && plugged != 1 && !onPc) continue;
-                UiDeviceEntry e;
-                e.name = all[i].name.c_str(); e.id = all[i].id.c_str();
-                e.active = plugged == 1 || onPc || (plugged < 0 && connected);
-                idx.push_back((int)i);
-                out.push_back(e);
+            // Two passes: plugged devices first (HB, 2026-12-09: an absent keyboard still came first).
+            for (int pass = 0; pass < 2; pass++)
+                for (size_t i = 0; i < all.size(); i++) {
+                    const int plugged = consync::ConsolePlugged(kind, all[i].vid, all[i].pid);
+                    const bool onPc = PcPresent(all[i].vid, all[i].pid) && PcAnswer(all[i].vid, all[i].pid, kind == 'k' ? 'K' : 'M') == 1;
+                    if (hide && plugged != 1 && !onPc) continue;
+                    UiDeviceEntry e;
+                    e.name = all[i].name.c_str(); e.id = all[i].id.c_str();
+                    e.active = plugged == 1 || onPc || (plugged < 0 && connected);
+                    if (e.active != (pass == 0)) continue;
+                    idx.push_back((int)i);
+                    out.push_back(e);
+                }
+            // When what is plugged changes (start, plug, unplug), an absent selection moves to the
+            // first plugged device. Only then: a device picked by hand afterwards stays picked.
+            std::string active;
+            bool selActive = false;
+            for (size_t k = 0; k < idx.size(); k++) {
+                if (!out[k].active) continue;
+                active += all[idx[k]].id + ";";
+                selActive = selActive || (all[idx[k]].vid == selVid && all[idx[k]].pid == selPid);
+            }
+            if (active != lastActive) {
+                lastActive = active;
+                if (!selActive && !active.empty()) { selVid = all[idx[0]].vid; selPid = all[idx[0]].pid; }
             }
             bool selShown = false;
             for (size_t k = 0; k < idx.size(); k++)
@@ -772,8 +919,9 @@ void DrawMappingPage(float w, float h) {
             return 0;
         }
     };
-    Lists::Build(g_keyboards, 'k', connected, s_kbIdx, s_kb, g_kbVid, g_kbPid);
-    Lists::Build(g_mice, 'm', connected, s_msIdx, s_ms, g_msVid, g_msPid);
+    static std::string s_kbActive = "?", s_msActive = "?";   // "?": the first frame counts as a change
+    Lists::Build(g_keyboards, 'k', connected, s_kbIdx, s_kb, g_kbVid, g_kbPid, s_kbActive);
+    Lists::Build(g_mice, 'm', connected, s_msIdx, s_ms, g_msVid, g_msPid, s_msActive);
     const int kbIndex = Lists::Pos(g_keyboards, s_kbIdx, g_kbVid, g_kbPid);
     const int msIndex = Lists::Pos(g_mice, s_msIdx, g_msVid, g_msPid);
     BuildGrid(s_grid, s_gridLabels, s_gridKeys);
@@ -816,6 +964,26 @@ void DrawMappingPage(float w, float h) {
     UpdateManualModel(s_model);
 
     DrawUiGlossyMapping(s_model, g_tab, w, h);
+
+    // Mouse advanced settings: a gear at the end of the "Mouse settings" title (HB, 2026-12-09:
+    // it belongs to the mouse part, not to the status bar).
+    if (!s_model.wizardActive && s_model.manualCaptureIndex < 0) {
+        const float k = w / 1280.0f, cx = 1220.0f * k, cy = 175.0f * k, r = 11.0f * k;
+        ImGui::SetCursorPos(ImVec2(cx - 16.0f * k, cy - 16.0f * k));
+        const bool open = ImGui::InvisibleButton("##mouse_advanced", ImVec2(32.0f * k, 32.0f * k));
+        const bool hot = ImGui::IsItemHovered();
+        const ImU32 col = hot ? IM_COL32(245, 211, 90, 255) : IM_COL32(111, 195, 255, 255);
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        for (int t = 0; t < 8; t++) {   // teeth
+            const float a = t * 3.14159265f / 4.0f;
+            dl->AddLine(ImVec2(cx + cosf(a) * r * 0.8f, cy + sinf(a) * r * 0.8f), ImVec2(cx + cosf(a) * r * 1.3f, cy + sinf(a) * r * 1.3f), col, 3.5f * k);
+        }
+        dl->AddCircle(ImVec2(cx, cy), r * 0.85f, col, 24, 2.5f * k);
+        dl->AddCircle(ImVec2(cx, cy), r * 0.35f, col, 16, 2.0f * k);
+        if (hot) ImGui::SetTooltip("%s", L4("Souris : réglages avancés", "Mouse: advanced settings",
+                                            "Ratón: ajustes avanzados", "Mouse: configurações avançadas"));
+        if (open) UiWinOpenDialog("aim");
+    }
 
     if (!g_kbValid)
         EmptyStatePanel(w, 38.0f, 254.0f, 348.0f, 372.0f,
@@ -941,7 +1109,8 @@ void DrawMappingPage(float w, float h) {
 // ============================================================================
 struct GameEntry {
     uint32_t    tid;
-    std::string name, auroraName, cameraName;
+    std::string name, auroraName, cameraName, xeniaName;
+    bool        console = false;   // in the Aurora library or seen by the plugin
     void*       tex;
     int         w, h;
     int         coverState;   // 0 not tried, 1 asked to the console, 2 done (loaded or absent)
@@ -953,6 +1122,9 @@ void*    g_bigCover = nullptr;
 int      g_bigW = 0, g_bigH = 0;
 uint32_t g_bigTid = 0;
 uint32_t g_selectedTid = 0;
+bool     g_gamesOpenDemo = false;   // --open=games-open (screenshots)
+bool     g_gamesFoldersDemo = false;   // --open=games-folders (screenshots)
+bool     g_gamesCoversDemo = false;    // --open=games-covers: the XboxUnity picker for the game in front
 
 int   g_profSensitivity = 10000, g_profDeadzone = 0, g_profAntiDeadzone = 0, g_profStickLayout = 0;
 int   g_profAntiDeadzoneY = 0, g_profSmoothing = 0, g_profCurveType = 0;
@@ -1000,6 +1172,33 @@ void LoadEditorForSelection() {
     ResetProfileEditor();
 }
 
+// Aim changes from the Xenia loop (2026-12-13; the F5/F6/F7 keys are off since 2026-12-17): into the game profile, so Send takes them to
+// the console. The other fields keep what the profile (or the device) has; the editor then
+// shows the selected game again.
+void SaveAimToProfile(uint32_t tid, int32_t sens, bool invert) {
+    if (!g_msValid || !tid) { plat::Log("aim %08X: no mouse chosen, sensitivity %d not saved", (unsigned)tid, (int)sens); return; }
+    const uint32_t keep = g_selectedTid;
+    g_selectedTid = tid;
+    LoadEditorForSelection();
+    g_profSensitivity = sens;
+    g_profInvertY = invert;
+    const char* name = ProfileName(tid);
+    for (size_t i = 0; !name[0] && i < g_games.size(); i++)
+        if (g_games[i].tid == tid) name = g_games[i].name.c_str();
+    char nm[32];
+    _snprintf(nm, sizeof(nm) - 1, "%s", name); nm[sizeof(nm) - 1] = 0;
+    const bool ok = ApplyMouseProfileFull(g_msVid, g_msPid, tid, g_profSensitivity, g_profInvertY, g_profDeadzone,
+                                          g_profCurveType == 1 ? CURVE_EXPONENTIAL : CURVE_LINEAR, g_profCurveExp,
+                                          nm[0] ? nm : nullptr, g_profAntiDeadzone, ModelConfigPath().c_str(),
+                                          g_profStickLayout, g_profAntiDeadzoneY, g_profSmoothing);
+    ModelOwnWriteDone();
+    plat::Log(ok ? "aim %08X: sensitivity %d, invert %d saved in the game profile" : "aim %08X: FAILED to save sensitivity %d",
+              (unsigned)tid, (int)sens, invert ? 1 : 0);
+    if (ok) g_gamesDirty = true;   // reloads g_profiles
+    g_selectedTid = keep;
+    if (keep != tid) LoadEditorForSelection();
+}
+
 void FreeCovers() {
     for (size_t i = 0; i < g_games.size(); i++) ModelReleaseTexture(g_games[i].tex);
     ModelReleaseTexture(g_bigCover);
@@ -1036,18 +1235,34 @@ void BuildGameLibrary() {
     if (plat::ReadWholeFile(plat::CacheFile("content.db"), db) && !db.empty()) {
         std::vector<AuroraTitle> titles;
         ReadAuroraTitles((const unsigned char*)db.data(), db.size(), titles);
-        for (size_t i = 0; i < titles.size(); i++) AddGame(titles[i].titleId, titles[i].name.c_str(), nullptr);
+        // Only the games stored on the console (HB 2026-12-12): Aurora also lists the PC's games
+        // that NetISO Manager serves (\NetISO\...) while it is open, and tools (DashLaunch, this Studio).
+        for (size_t i = 0; i < titles.size(); i++) {
+            const AuroraTitle& t = titles[i];
+            if (t.dir.compare(0, 8, "\\NetISO\\") == 0 || (t.titleId >> 16) >= 0xFFFE || t.dir == "\\X360RemapStudio") continue;
+            AddGame(t.titleId, t.name.c_str(), nullptr);
+            for (size_t k = 0; k < g_games.size(); k++) if (g_games[k].tid == t.titleId) g_games[k].console = true;
+        }
     }
     const std::vector<uint32_t> seen = ListKnownTitleIds(plat::WorkFile("known_titles.txt").c_str());
     for (size_t i = 0; i < seen.size(); i++) {
         // System Title IDs (dashboards, Aurora, tools) are not games.
         if ((seen[i] >> 16) >= 0xFFFE && !HasProfile(seen[i])) continue;
-        AddGame(seen[i], nullptr, nullptr);
+        AddGame(seen[i], nullptr, nullptr);   // played on the console, maybe through NetISO: not counted as stored there
+    }
+    // This PC's Xenia games (recent, added, game folders) get a profile too.
+    const std::vector<AimGameInfo>& pc = AimPageGames();
+    for (size_t i = 0; i < pc.size(); i++) {
+        if (!pc[i].titleId) continue;
+        AddGame(pc[i].titleId, nullptr, nullptr);
+        for (size_t k = 0; k < g_games.size(); k++)
+            if (g_games[k].tid == pc[i].titleId && g_games[k].xeniaName.empty()) g_games[k].xeniaName = pc[i].name;
     }
     for (size_t i = 0; i < g_profiles.size(); i++) AddGame(g_profiles[i].titleId, nullptr, nullptr);
 
-    std::string cams;
+    std::string cams, xcams;
     plat::ReadWholeFile(plat::WorkFile("camera_addresses.txt"), cams);
+    if (plat::ReadWholeFile(plat::WorkFile("xenia_camera_lines.txt"), xcams)) cams += "\n" + xcams;
     size_t start = 0;
     while (start < cams.size()) {
         size_t end = cams.find('\n', start);
@@ -1072,6 +1287,7 @@ void BuildGameLibrary() {
         else if (!e.auroraName.empty()) e.name = e.auroraName;
         else if (pn[0]) e.name = pn;
         else if (!e.cameraName.empty()) e.name = e.cameraName;
+        else if (!e.xeniaName.empty()) e.name = e.xeniaName;
         else {
             char buf[32];
             _snprintf(buf, sizeof(buf) - 1, "Title ID %08X", (unsigned)e.tid); buf[sizeof(buf) - 1] = 0;
@@ -1081,11 +1297,47 @@ void BuildGameLibrary() {
     std::sort(g_games.begin(), g_games.end(), GameNameLess);
 }
 
+// A PNG / JPEG / BMP cover (chosen, or downloaded from XboxUnity) at most maxW x maxH, box-averaged.
+void* LoadCoverBytes(const std::string& bytes, int maxW, int maxH, int& w, int& h) {
+    if (bytes.empty()) return nullptr;
+    int fw = 0, sh = 0, comp = 0;
+    unsigned char* px = stbi_load_from_memory((const unsigned char*)bytes.data(), (int)bytes.size(), &fw, &sh, &comp, 4);
+    if (!px) return nullptr;
+    // A whole box (back, spine and front side by side, wider than tall) keeps its front, the right part (NetISO's front_cover).
+    // shortcut: assumes the usual 440x600 front; a user crops by hand otherwise.
+    const int sw = fw > sh ? std::min(fw, (int)std::lround(sh * 440.0 / 600.0)) : fw, sx = fw - sw;
+    const float k = std::min(1.0f, std::min((float)maxW / sw, (float)maxH / sh));
+    w = std::max(1, (int)(sw * k)); h = std::max(1, (int)(sh * k));
+    std::vector<unsigned char> out((size_t)w * h * 4);
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            const int x0 = x * sw / w, x1 = std::max(x0 + 1, (x + 1) * sw / w), y0 = y * sh / h, y1 = std::max(y0 + 1, (y + 1) * sh / h);
+            unsigned sum[4] = { 0, 0, 0, 0 };
+            for (int yy = y0; yy < y1; yy++)
+                for (int xx = x0; xx < x1; xx++)
+                    for (int c = 0; c < 4; c++) sum[c] += px[((size_t)yy * fw + sx + xx) * 4 + c];
+            const unsigned n = (unsigned)((x1 - x0) * (y1 - y0));
+            for (int c = 0; c < 4; c++) out[((size_t)y * w + x) * 4 + c] = (unsigned char)(sum[c] / n);
+        }
+    stbi_image_free(px);
+    return ModelCreateTexture(&out[0], w, h);
+}
+
+void* LoadCoverPicture(const std::string& path, int maxW, int maxH, int& w, int& h) {
+    std::string bytes;
+    return plat::ReadWholeFile(path, bytes) ? LoadCoverBytes(bytes, maxW, maxH, w, h) : nullptr;
+}
+
 void* LoadCoverFromCache(uint32_t tid, int maxW, int maxH, int& w, int& h) {
     char name[40];
     _snprintf(name, sizeof(name) - 1, "covers\\%08X.asset", (unsigned)tid); name[sizeof(name) - 1] = 0;
+    std::string picture;   // one the user chose or XboxUnity's wins over the console's
+    if (CoverPicturePath(tid, &picture)) {
+        void* tex = LoadCoverPicture(picture, maxW, maxH, w, h);
+        if (tex) return tex;
+    }
     std::string bytes;
-    if (!plat::ReadWholeFile(plat::CacheFile(name), bytes) || bytes.empty()) return nullptr;
+    if (!plat::ReadWholeFile(plat::CacheFile(name), bytes) || bytes.empty()) return nullptr;   // Aurora's own, from the console
     std::vector<unsigned char> rgba;
     if (!DecodeAuroraAsset((const unsigned char*)bytes.data(), bytes.size(), AURORA_ASSET_BOXART, maxW, maxH, rgba, w, h, true))
         return nullptr;
@@ -1095,7 +1347,8 @@ void* LoadCoverFromCache(uint32_t tid, int maxW, int maxH, int& w, int& h) {
 bool CoverCached(uint32_t tid) {
     char name[40];
     _snprintf(name, sizeof(name) - 1, "covers\\%08X.asset", (unsigned)tid); name[sizeof(name) - 1] = 0;
-    return plat::FileExists(plat::CacheFile(name));
+    std::string picture;
+    return plat::FileExists(plat::CacheFile(name)) || CoverPicturePath(tid, &picture);
 }
 
 void DrawGamesPage(float w, float h) {
@@ -1108,11 +1361,14 @@ void DrawGamesPage(float w, float h) {
     static bool s_nameOpen = false;
 
     const uint64_t titlesStamp = plat::FileStamp(plat::WorkFile("known_titles.txt"));
-    const uint64_t camStamp = plat::FileStamp(plat::WorkFile("camera_addresses.txt"));
+    const uint64_t camStamp = CameraFilesStamp();
     const uint32_t auroraGen = consync::AuroraGeneration();
     const bool auroraChanged = (s_auroraGen != auroraGen);
-    static bool s_dbSeen = false;
-    const bool dbNow = plat::FileExists(plat::CacheFile("content.db"));
+    static uint64_t s_dbSeen = 0;
+    const uint64_t dbNow = plat::FileStamp(plat::CacheFile("content.db"));   // a refresh rewrites it
+    const std::vector<AimGameInfo>& pc = AimPageGames();
+    static size_t s_pcCount = ~(size_t)0;
+    if (pc.size() != s_pcCount) { s_pcCount = pc.size(); g_gamesDirty = true; }
     if (g_gamesDirty || titlesStamp != s_titlesStamp || camStamp != s_camStamp || s_extGen != g_externalGen ||
         s_vid != g_msVid || s_pid != g_msPid || dbNow != s_dbSeen) {
         g_gamesDirty = false;
@@ -1127,6 +1383,11 @@ void DrawGamesPage(float w, float h) {
         for (size_t i = 0; i < g_games.size(); i++)
             if (g_games[i].coverState == 1) g_games[i].coverState = 0;
         if (!g_bigCover) g_bigTid = 0;
+    }
+    for (uint32_t tid; CoverTakeChanged(&tid);) {   // a cover downloaded or chosen: drawn again from the cache
+        for (size_t i = 0; i < g_games.size(); i++)
+            if (g_games[i].tid == tid) { ModelReleaseTexture(g_games[i].tex); g_games[i].tex = nullptr; g_games[i].coverState = 0; }
+        if (g_bigTid == tid) g_bigTid = 0;
     }
 
     s_view.resize(g_games.size());
@@ -1156,11 +1417,120 @@ void DrawGamesPage(float w, float h) {
     gm.nameEditing = false;
     gm.nameBuf = s_nameBuf;
 
-    DrawUiGlossyGames(gm, g_tab, w, h);
+    // --- Games page: carousel tiles (library games, then PC games without a Title ID) ----
+    static GamesPageState s_st;
+    if (g_gamesFoldersDemo) { g_gamesFoldersDemo = false; s_st.folders = true; }
+    if (s_st.filter < 0) {   // first visit: the games of where the user plays (welcome page choice)
+        const int dest = plat::Settings().destination;
+        s_st.filter = dest == 1 ? 1 : dest == 2 ? 2 : 0;
+    }
+    static std::vector<GamesTile> s_tiles;
+    s_tiles.clear();
+    s_st.counts[0] = s_st.counts[1] = s_st.counts[2] = 0;
+    for (size_t i = 0; i < g_games.size(); i++) {
+        GamesTile t;
+        t.tid = g_games[i].tid; t.name = g_games[i].name; t.libIndex = (int)i;
+        t.tex = (g_bigTid == t.tid && g_bigCover) ? g_bigCover : g_games[i].tex;
+        t.onConsole = g_games[i].console; t.hasProfile = s_view[i].hasProfile;
+        for (size_t k = 0; k < pc.size(); k++)
+            if (pc[k].titleId == t.tid) { t.pcPath = pc[k].path; t.camStatus = pc[k].status; break; }
+        if (t.pcPath.empty()) t.camStatus = !g_games[i].cameraName.empty() ? 2 : 0;
+        // HB 2026-12-12: the games of this PC and every game of the console's Aurora library
+        // (console-only ones dark with a ribbon: they cannot start here), plus any game with a profile.
+        if (t.pcPath.empty() && !t.onConsole && !t.hasProfile) continue;
+        s_st.counts[0]++; if (t.onConsole) s_st.counts[1]++; if (!t.pcPath.empty()) s_st.counts[2]++;
+        if ((s_st.filter == 1 && !t.onConsole) || (s_st.filter == 2 && t.pcPath.empty())) continue;
+        s_tiles.push_back(t);
+    }
+    for (size_t k = 0; k < pc.size(); k++) {   // PC games whose Title ID is unreadable
+            if (pc[k].titleId) continue;
+            s_st.counts[0]++; s_st.counts[2]++;
+            if (s_st.filter == 1) continue;
+            GamesTile t;
+            t.name = pc[k].name; t.pcPath = pc[k].path; t.camStatus = pc[k].status;
+            s_tiles.push_back(t);
+        }
+    // The game in front stays in front when the list is rebuilt (cover arrived, profile saved).
+    static uint32_t s_shownTid = 0;
+    static std::string s_shownPath;
+    {
+        const int f = s_st.focus;
+        const bool same = f >= 0 && f < (int)s_tiles.size() && s_tiles[f].tid == s_shownTid && (s_shownTid || s_tiles[f].pcPath == s_shownPath);
+        if (!same && (s_shownTid || !s_shownPath.empty()))
+            for (size_t i = 0; i < s_tiles.size(); i++)
+                if (s_shownTid ? s_tiles[i].tid == s_shownTid : s_tiles[i].pcPath == s_shownPath) { s_st.focus = (int)i; s_st.pos = (float)i; break; }
+    }
+    const int libSel = (s_st.focus >= 0 && s_st.focus < (int)s_tiles.size()) ? s_tiles[s_st.focus].libIndex : -1;
+    gm.panelOnly = true;
+    gm.selected = -1;
+    DrawUiGlossyGames(gm, g_tab, w, h);   // header and background (the panel is drawn on request below)
 
-    if (gm.selected >= 0 && gm.selected < (int)g_games.size()) g_selectedTid = g_games[gm.selected].tid;
-    else g_selectedTid = 0;
-    if (gm.reqSelect && gm.selected >= 0) LoadEditorForSelection();
+    GamesProfileView pv;
+    pv.ownProfile = libSel >= 0 && HasProfile(g_games[libSel].tid);
+    pv.sensitivity = &g_profSensitivity;
+    pv.gimxMode = &g_profGimxMode; pv.gimxMultX = &g_profGimxMultX; pv.gimxMultY = &g_profGimxMultY;
+    // "Import from XboxUnity...": the site's pictures become textures as they arrive, one per frame.
+    if (s_st.coverPicker) {
+        const CoverChoicesState cs = CoverChoicesNow();
+        if (cs.titleId == s_st.coverTid) {
+            s_st.choicesDone = cs.done;
+            std::string bytes;
+            if (s_st.choices.size() < cs.count && CoverChoicePicture(s_st.choices.size(), &bytes)) {
+                GamesPageState::Choice c;
+                c.tex = LoadCoverBytes(bytes, 128, 176, c.w, c.h);
+                s_st.choices.push_back(c);
+            }
+        }
+    }
+    const int req = DrawGamesCarousel(s_tiles, s_st, pv, w);
+    if (g_gamesCoversDemo && s_st.focus >= 0 && s_st.focus < (int)s_tiles.size()) {
+        g_gamesCoversDemo = false;
+        s_st.coverTid = s_tiles[s_st.focus].tid;
+        s_st.coverPicker = true; s_st.choices.clear(); s_st.choicesDone = false; CoverChoicesStart(s_st.coverTid);
+    }
+    if (req == GR_COVER_UNITY) { s_st.coverPicker = true; s_st.choices.clear(); s_st.choicesDone = false; CoverChoicesStart(s_st.coverTid); }
+    if (req == GR_COVER_PICK) { CoverFromChoice(s_st.coverTid, (size_t)s_st.coverPick); s_st.coverPicker = false; }
+    if (req == GR_COVER_RESET) CoverDownloadAgain(s_st.coverTid);
+    if (req == GR_COVER_FILE) {
+        std::string picture;
+        if (plat::OpenFileDialog(ImGui::GetIO().ImeWindowHandle, L"Image (PNG, JPG, BMP)\0*.png;*.jpg;*.jpeg;*.bmp\0\0", picture)) CoverFromFile(s_st.coverTid, picture);
+    }
+    if (!s_st.coverPicker && !s_st.choices.empty()) {   // picker closed: its pictures go
+        for (size_t i = 0; i < s_st.choices.size(); i++) ModelReleaseTexture(s_st.choices[i].tex);
+        s_st.choices.clear();
+    }
+    if (g_gamesOpenDemo && g_selectedTid)   // --open=games-open --game=<tid>: that game's page
+        for (size_t i = 0; i < s_tiles.size(); i++) if (s_tiles[i].tid == g_selectedTid) { s_st.focus = (int)i; break; }
+    // Remember the game in front only now: the carousel may have moved it this frame.
+    s_shownTid = 0; s_shownPath.clear();
+    if (s_st.focus >= 0 && s_st.focus < (int)s_tiles.size()) { s_shownTid = s_tiles[s_st.focus].tid; s_shownPath = s_tiles[s_st.focus].pcPath; }
+
+    // The game in front is the selected game (its profile loads in the editor).
+    const int newSel = (s_st.focus >= 0 && s_st.focus < (int)s_tiles.size()) ? s_tiles[s_st.focus].libIndex : -1;
+    const uint32_t newTid = newSel >= 0 ? g_games[newSel].tid : 0;
+    const bool switched = newTid != g_selectedTid;
+    if (switched) { g_selectedTid = newTid; LoadEditorForSelection(); }
+    if (req == GR_MORE_SETTINGS) s_st.settings = true;
+    if (req == GR_REFRESH) { AimPageRescan(); consync::RefreshAurora(); g_gamesDirty = true; }
+    if (switched) s_st.settings = false;
+    if (g_gamesOpenDemo && newSel >= 0) { g_gamesOpenDemo = false; s_st.settings = true; }   // --open=games-open
+
+    // The game's page: the shared profile panel (sliders, mouse method, save) on its right,
+    // over the glass the carousel drew. Closed by its cross or Esc (games_page_win).
+    if (s_st.settings && newSel >= 0 && !s_st.coverPicker) {
+        gm.noHeader = gm.noCover = true;
+        gm.selected = newSel;
+        DrawUiGlossyGames(gm, g_tab, w, h);
+        gm.noHeader = gm.noCover = false;
+    }
+    gm.selected = newSel;   // rename / save / delete below act on it
+    if (req == GR_SAVE_PROFILE && newSel >= 0) gm.reqSave = true;   // the sensitivity slider was let go
+    gm.firstVisible = (int)g_games.size(); gm.lastVisible = -1;
+    for (int i = s_st.firstShown; i <= s_st.lastShown && i < (int)s_tiles.size(); i++) {
+        const int li = s_tiles[i].libIndex;
+        if (li < 0) continue;
+        gm.firstVisible = std::min(gm.firstVisible, li); gm.lastVisible = std::max(gm.lastVisible, li);
+    }
 
     // --- covers: one per frame at most, visible cells first ---------------------
     bool didOne = false;
@@ -1173,7 +1543,8 @@ void DrawGamesPage(float w, float h) {
             e.coverState = 2;
             didOne = true;
         } else {
-            consync::RequestCover(e.tid);
+            consync::RequestCover(e.tid);   // Aurora's, when the console is there
+            CoverDownload(e.tid);           // else XboxUnity's, as NetISO Manager does
             e.coverState = 1;
         }
     }
@@ -1286,13 +1657,19 @@ void ModelRefreshGames() { g_gamesDirty = true; }
 
 int  ModelActiveTab() { return g_tab; }
 void ModelOpenPad(int index) { g_padWanted = index; }
+bool ModelPadViewOpen() { return g_padView >= 0; }
 static std::string g_reportDemo;   // --open=report-demo: the console problem report page, for screenshots
 void ModelDemoReport(const char* line) { g_reportDemo = line; }
 static int g_quitDemo = 0;   // --open=quit-demo (1: header with the Quit button) / quit-ask-demo (2: the question)
 void ModelDemoQuit(int stage) { g_quitDemo = stage; UiGlossySetQuitButton(true); }
 static bool g_howToDemo = false;   // --open=howto-console0..4
 void ModelDemoHowTo(int topic) { g_howToDemo = true; UiGlossyHowToTopic(topic); g_tab = 3; }
+static bool g_portMapDemo = false;   // --open=portmap-demo: the console USB port assistant, sample ports
+void ModelDemoPortMap() { g_portMapDemo = true; }
 void ModelSetTab(int tab) { if (tab >= 0 && tab <= 5) g_tab = tab; }
+void ModelGamesOpenDemo() { g_gamesOpenDemo = true; }
+void ModelGamesFoldersDemo() { g_gamesFoldersDemo = true; }
+void ModelGamesCoversDemo() { g_gamesCoversDemo = true; }
 void ModelSelectGame(uint32_t titleId) { g_selectedTid = titleId; g_gamesDirty = true; }
 void ModelSkipSplash() { g_skipSplash = true; }
 
@@ -1427,12 +1804,20 @@ void* ModelCreateTexture(const unsigned char* rgba, int w, int h) {
     return view;
 }
 
+// Released at the start of the next frame: the draw list of this frame may still hold the
+// texture (a cover replaced while the carousel moves), and drawing a freed one crashes the driver.
+static std::vector<void*> s_releaseLater;
 void ModelReleaseTexture(void* texture) {
-    if (texture) ((ID3D11ShaderResourceView*)texture)->Release();
+    if (texture) s_releaseLater.push_back(texture);
+}
+static void ReleaseOldTextures() {
+    for (size_t i = 0; i < s_releaseLater.size(); i++) ((ID3D11ShaderResourceView*)s_releaseLater[i])->Release();
+    s_releaseLater.clear();
 }
 
 void ModelInit(ID3D11Device* device) {
     g_device = device;
+    MigrateXeniaLines();   // Xenia finds leave the console's camera file (shared camera lines spec)
     const int bad = CheckGlossyAssetTable();
     if (bad >= 0) plat::Log("glossy: manifest misaligned at entry %d", bad);
     int ok = 0;
@@ -1450,6 +1835,16 @@ void ModelInit(ID3D11Device* device) {
     }
     UiGlossySetTextures(g_glossyTex);
     plat::Log("glossy: %d/%d textures loaded", ok, (int)GA_COUNT);
+    for (int i = 0; i < CONSOLE_ART_COUNT; i++) {
+        int w = 0, h = 0, comp = 0;
+        unsigned char* px = stbi_load_from_memory(g_consoleArt[i].data, g_consoleArt[i].size, &w, &h, &comp, 4);
+        if (!px) continue;
+        g_consoleArtTex[i].tex = (ImTextureID)ModelCreateTexture(px, w, h);
+        g_consoleArtTex[i].w = w; g_consoleArtTex[i].h = h;
+        g_consoleArtTex[i].present = g_consoleArtTex[i].tex != 0;
+        stbi_image_free(px);
+    }
+    UiGlossySetConsoleArt(g_consoleArtTex);
 
     // First start: an empty configuration, exactly like the console Studio
     // ("[]" = no custom setting, the plugin applies its defaults).
@@ -1464,78 +1859,42 @@ void ModelShutdown() {
         ModelReleaseTexture((void*)g_glossyTex[i].tex);
         g_glossyTex[i] = UiSkinTex();
     }
+    UiGlossySetConsoleArt(0);
+    for (int i = 0; i < CONSOLE_ART_COUNT; i++) {
+        ModelReleaseTexture((void*)g_consoleArtTex[i].tex);
+        g_consoleArtTex[i] = UiSkinTex();
+    }
     delete g_wizard; g_wizard = nullptr;
     delete g_manual; g_manual = nullptr;
 }
 
-// ============================================================================
-// In-game display page (overlay_settings.txt, CONTRACT.md): the console Studio's
-// page on the PC's working copy. "Save" writes that copy; "Send" takes it to the
-// console with the other files (sync.cpp also keeps enable_overlay.txt in step).
-// ============================================================================
-static uint32_t PackOverlayTexel(unsigned r, unsigned g, unsigned b, unsigned a) {
-    return r | (g << 8) | (b << 16) | (a << 24);   // R, G, B, A bytes: DXGI_FORMAT_R8G8B8A8_UNORM
-}
-
-static void DrawOverlayPage(float w, float h) {
-    static OverlaySettings s_set, s_shown;
-    static GlossyOverlayModel s_om;
-    static uint64_t s_stamp = 0;
-    static bool s_loaded = false;
-    static void* s_tex = nullptr;
-    static int s_prevKey = -1;
-
-    // Follows the file: first visit, a pull from the console, a restore.
-    const std::string path = plat::WorkFile("overlay_settings.txt");
-    const uint64_t stamp = plat::FileStamp(path);
-    if (!s_loaded || stamp != s_stamp) {
-        s_loaded = true;
-        s_stamp = stamp;
-        OverlayLoad(path.c_str(), s_set);   // no file yet = the plugin's defaults
-        s_om.s = &s_set;
-    }
-    if (!s_tex || !OverlaySameLook(s_shown, s_set)) {
-        static std::vector<unsigned char> s_pixels;
-        s_pixels.resize((size_t)OVPV_W * OVPV_H * 4);
-        OverlayPreviewSetFrench(GetLanguage() == LANG_FR);
-        OverlayPreviewRender(s_set, &s_pixels[0], OVPV_W * 4, PackOverlayTexel);
-        ModelReleaseTexture(s_tex);
-        s_tex = ModelCreateTexture(&s_pixels[0], OVPV_W, OVPV_H);
-        s_shown = s_set;
-    }
-    s_om.overlayTex = (ImTextureID)s_tex;
-    // A game picture behind the drawing (HB, 2026-11-18), decoded once.
-    static void* s_bg = nullptr;
-    static bool s_bgTried = false;
-    if (!s_bgTried) {
-        s_bgTried = true;
-        int bw = 0, bh = 0, comp = 0;
-        unsigned char* px = stbi_load_from_memory(kPreviewBgJpg, (int)kPreviewBgJpgSize, &bw, &bh, &comp, 4);
-        if (px) { s_bg = ModelCreateTexture(px, bw, bh); stbi_image_free(px); }
-        else plat::Log("preview: game picture could not be decoded");
-    }
-    s_om.previewTex = (ImTextureID)s_bg;
-    const int key = (int)KeyCaptureHeldCode();
-    s_om.keyEvent = (key > 0 && key != s_prevKey) ? key : 0;
-    s_prevKey = key;
-
-    DrawUiGlossyOverlay(s_om, g_tab, w, h);
-    if (s_om.reqSave) {
-        s_om.reqSave = false;
-        s_om.savedOk = OverlaySave(path.c_str(), s_set);
-        s_stamp = plat::FileStamp(path);   // our own write: what is on screen stays
-        s_om.savedAt = ImGui::GetTime();
-        if (s_om.savedOk)
-            plat::Toast("%s", L4("Enregistr\xC3\xA9 sur ce PC : clique sur Envoyer pour la console",
-                                 "Saved on this PC: click Send for the console",
-                                 "Guardado en este PC: pulsa Enviar para la consola",
-                                 "Salvo neste PC: clique em Enviar para o console"));
-    }
-}
-
 void ModelDrawPages(float w, float h) {
+    ReleaseOldTextures();   // the previous frame is on screen: nothing draws them any more
     EnsureConfigLoaded();
     ScanPcDevicesIfWanted();
+    {
+        uint32_t tid; int32_t sens; bool inv;
+        if (XeniaPlayTakeAim(tid, sens, inv)) SaveAimToProfile(tid, sens, inv);
+    }
+    SharedLinesPump();
+    {   // once the library is known: fetch the shared camera lines of every game (at most daily per game)
+        static bool s_wanted = false;
+        if (!s_wanted && !g_games.empty() && plat::Settings().shareLines != 0) {   // not before the sharing question
+            s_wanted = true;
+            for (size_t i = 0; i < g_games.size(); i++) SharedLinesWant(g_games[i].tid);
+        }
+    }
+    {   // the overlay's keyboard drawing shows the keys of the profile in play (the default one otherwise)
+        const ModelDevice kb = ModelSelectedKeyboard();
+        const HidDeviceMapping* m = kb.valid ? FindMapping(kb.vid, kb.pid) : nullptr;
+        HidKeyMapEntry keys[MAX_MERGED_KEYS];
+        const uint8_t n = m ? ResolveEffectiveKeyMap(m, XeniaPlayView().runningTitle, keys, MAX_MERGED_KEYS)
+                            : GetDefaultKeyMap(keys, MAX_MERGED_KEYS);
+        std::vector<uint8_t> hids;
+        for (uint8_t i = 0; i < n; i++)
+            if (keys[i].action && keys[i].code != 0x28 && keys[i].code != 0x29) hids.push_back(keys[i].code);   // Enter / Esc: menus
+        PcOverlaySetKeys(hids);
+    }
     RefreshDevices();
     // Selection kept by VID:PID so it survives a refreshed list; first device
     // of each list when the previous one is gone.
@@ -1563,8 +1922,10 @@ void ModelDrawPages(float w, float h) {
     }
 
     // Same five tabs, in the same order, as the header the console Studio draws (ui_glossy.cpp),
-    // plus the Windows-only Direct aim page (Xenia, stage 2).
-    UiGlossySetExtraTab(L4("Visée directe", "Direct aim", "Apuntado directo", "Mira direta"));
+    // The Windows Games page holds Direct aim since 2026-12-09: no sixth tab.
+    UiGlossySetExtraTab(nullptr);
+    UiGlossySetFirstTabLabel("Remap");
+    UiGlossySetGamesTabLabel(L4("Jeux", "Games", "Juegos", "Jogos"));
     AimPageTick();   // the pad profile follows key changes made on any page while playing
     if (g_quitDemo == 2) {
         if (DrawUiGlossyConfirm(Tr(STR_QUIT_T), Tr(STR_QUIT_TEXT), Tr(STR_QUIT), Tr(STR_QUIT_STAY), w, h) != 0) g_quitDemo = 1;
@@ -1572,8 +1933,6 @@ void ModelDrawPages(float w, float h) {
         if (DrawUiGlossyReport(g_reportDemo.c_str(), w, h) != 0) g_reportDemo.clear();
     } else if (WelcomeActive()) {
         DrawWelcomeWin(w, h);   // "where do you want to play?" until chosen (welcome_win.cpp)
-    } else if (g_tab == 5) {
-        DrawAimPageWin(w, h, g_tab);
     } else if (g_tab == 4) {
         GlossySupportModel sm;
         sm.version = kWinAppVersion;
@@ -1582,15 +1941,22 @@ void ModelDrawPages(float w, float h) {
         sm.kofiUrl = IsLinkIntact(kKofiUrl, kKofiUrlHash) ? kKofiUrl : nullptr;
         sm.paypal = IsLinkIntact(kPayPalEmail, kPayPalEmailHash) ? kPayPalEmail : nullptr;
         sm.githubUrl = IsLinkIntact(kGithubUrl, kGithubUrlHash) ? kGithubUrl : nullptr;
-        sm.youtubeUrl = nullptr;
+        sm.youtubeUrl = IsLinkIntact(kYoutubeUrl, kYoutubeUrlHash) ? kYoutubeUrl : nullptr;
         DrawUiGlossySupport(sm, g_tab, w, h);
+    } else if (g_portMapDemo) {
+        static GlossyPortWizard wz = { 2, "Corona", "0x62 v2.5", 17559, true, 5, 2, { 1, 1, 0, 0, 0 }, { "3:0", "3:1" }, -1, false };
+        const int c = DrawUiGlossyPortWizard(wz, w, h);
+        if (c == 2 && wz.step < wz.stepCount) wz.state[wz.step++] = 2;   // demo: skip walks the steps
+        if (c >= 11) wz.family = c - 10;
+        if (g_portMapDemo && wz.step == 2) DrawUiGlossyPortToast("New USB port 2:0 recorded, it will be used for the mapping. Map all the ports of your console?", w, h);
     } else if (g_tab == 3 && g_howToDemo) {
         DrawUiGlossyHowTo(g_tab, w, h);
     } else if (g_tab == 3) {
         DrawGuidePageWin(w, h, g_tab);   // two paged tutorials (guide_win.cpp)
     } else if (g_tab == 2) {
-        DrawOverlayPage(w, h);
-    } else if (g_tab == 1) {
+        DrawOverlayPageWin(w, h, g_tab);   // the PC overlay over Xenia (pc_overlay_win), nothing sent to the console
+    } else if (g_tab == 1 || g_tab == 5) {   // 5: the old Direct aim tab (--tab=5)
+        g_tab = 1;
         DrawGamesPage(w, h);
     } else {
         g_tab = 0;

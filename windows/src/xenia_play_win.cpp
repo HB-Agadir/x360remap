@@ -20,14 +20,47 @@
 #include "platform_win.h"
 #include "xenia_games_win.h"
 #include "xenia_pad_win.h"
+#include "mouse_stick_win.h"
+#include "../../../xenia-camera-finder/xinput_pad/pad_logic.h"
 
 #include <tlhelp32.h>
 
 namespace {
 
 std::mutex g_lock;
+bool g_aimPending = false;          // F5/F6/F7 changed the aim: to save in the game profile
+uint32_t g_aimTitle = 0;
+int32_t g_aimSens = 10000;
+bool g_aimInvert = false;
+void OnAimChanged(uint32_t titleId, int32_t sens, bool invert, void*) {
+    std::lock_guard<std::mutex> l(g_lock);
+    g_aimPending = true; g_aimTitle = titleId; g_aimSens = sens; g_aimInvert = invert;
+}
 PlayJobView g_view;
 volatile bool g_stop = false;
+
+// No camera: the mouse is the right stick, shared with the X360Remap pad in Xenia (pad_logic.h).
+struct StickCtx {
+    EffectiveMouseSettings e;
+    MouseStickState st;
+    volatile PadMouseStick* shared;
+};
+void OnStick(int32_t dx, int32_t dy, bool active, void* c) {
+    StickCtx* k = (StickCtx*)c;
+    int32_t x = 0, y = 0;
+    const uint32_t now = GetTickCount();
+    if (active) MouseToStick(k->e, &k->st, dx, dy, now, &x, &y);
+    else MouseStickReset(&k->st);
+    k->shared->rx = (int16_t)x;
+    k->shared->ry = (int16_t)y;
+    k->shared->active = active ? 1u : 0u;
+    k->shared->tick = now;
+    k->shared->magic = PAD_MOUSE_STICK_MAGIC;
+}
+void OnStickStatus(const PlayStatus& s, void*) {
+    std::lock_guard<std::mutex> l(g_lock);
+    g_view.aimOn = s.aimOn;
+}
 const int kWaitLimitMs = 120000;
 
 // A crash of the Studio while aiming must not leave Windows without a pointer (review
@@ -78,7 +111,13 @@ void Fail(PlayJobError e, const std::string& note) {
     g_view.note = note;
 }
 
-void OnStatus(const PlayStatus& s, void*) {
+void OnStatus(const PlayStatus& s, void* c) {
+    if (volatile PadMouseStick* sh = (volatile PadMouseStick*)c) {   // tells the pad whether F12 gave the mouse back to the PC
+        sh->rx = 0; sh->ry = 0;
+        sh->active = s.aimOn ? 1u : 0u;
+        sh->tick = GetTickCount();
+        sh->magic = PAD_MOUSE_STICK_MAGIC;
+    }
     std::lock_guard<std::mutex> l(g_lock);
     g_view.aimOn = s.aimOn;
     g_view.resolved = s.resolved;
@@ -110,7 +149,7 @@ std::string ProcessFolder(DWORD pid) {
     return ok ? FolderOf(Narrow(std::wstring(path, n))) : std::string();
 }
 
-void Job(std::string exe, std::string game, uint32_t wanted, std::string padProfile) {
+void Job(std::string exe, std::string game, uint32_t wanted, std::string padProfile, EffectiveMouseSettings mouse) {
     CamFinderLogOpen();
     Log("--- X360Remap Studio, play in Xenia: %s (title %08X)", game.c_str(), (unsigned)wanted);
 
@@ -188,8 +227,9 @@ void Job(std::string exe, std::string game, uint32_t wanted, std::string padProf
     }
     if (launched) CloseHandle(launched);
 
-    // All lines, as the command line does: learned first (the user's own), then built in.
-    const std::vector<LearnedCamera> lines = LoadLines(plat::WorkFile("camera_addresses.txt"));
+    // Xenia lines first (this PC's finds and shared ones), then built in. Console lines are
+    // not used here: the same build can need another line on the console (Metro 2033).
+    const std::vector<LearnedCamera> lines = LoadLines(plat::WorkFile("xenia_camera_lines.txt"));
     const LearnedCamera* e = PlayPickLine(g, lines);
     const bool pad = PadLoadedIn(x->Pid(), ProcessFolder(x->Pid()));
     Log("play in Xenia: \"%s\" title %08X build %08X, camera %s, X360Remap pad %s", g.name.c_str(), g.titleId, g.stamp,
@@ -200,6 +240,7 @@ void Job(std::string exe, std::string game, uint32_t wanted, std::string padProf
         g_view.gameName = g.name;
         g_view.runningTitle = g.titleId;
         g_view.hasCamera = e != nullptr;
+        g_view.gimx = mouse.gimxOn;
         g_view.padLoaded = pad;
     }
     FocusWindow(x->Window());
@@ -212,10 +253,37 @@ void Job(std::string exe, std::string game, uint32_t wanted, std::string padProf
         o.triggerKeys = !pad;           // the X360Remap pad gives the triggers; without it, Xenia's keyboard keys
         o.keysOnlyInXenia = true;       // F5, F6... stay free in the Studio and elsewhere
         o.stop = &g_stop;
-        RunPlayLoop(*x, g, *e, o, OnStatus, nullptr);
+        o.startSens = mouse.mouseSensitivity > 0 ? mouse.mouseSensitivity : 10000;   // the game profile's
+        o.startInvert = mouse.invertMouseY ? 1 : 0;
+        o.onAimChanged = OnAimChanged;
+        o.sensKeys = false;             // F6 clashes with Xenia; sensitivity and invert live on the game page (HB 2026-12-17)
+        HANDLE map = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(PadMouseStick), PAD_MOUSE_STICK_NAME);
+        void* view = map ? MapViewOfFile(map, FILE_MAP_WRITE, 0, 0, sizeof(PadMouseStick)) : nullptr;
+        RunPlayLoop(*x, g, *e, o, OnStatus, view);
+        if (view) UnmapViewOfFile(view);
+        if (map) CloseHandle(map);
     } else {
-        OverlaySet(1, "No direct aim for this game yet: Find the camera in X360Remap Studio");
-        while (x->Alive() && !g_stop) Sleep(200);
+        // shortcut: the settings are the ones at Play (sensitivity changed while playing applies next start).
+        HANDLE map = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(PadMouseStick), PAD_MOUSE_STICK_NAME);
+        void* view = map ? MapViewOfFile(map, FILE_MAP_WRITE, 0, 0, sizeof(PadMouseStick)) : nullptr;
+        if (view) {
+            StickCtx k;
+            k.e = mouse;
+            MouseStickReset(&k.st);
+            k.shared = (volatile PadMouseStick*)view;
+            OverlaySet(2, mouse.gimxOn ? "Mouse method: GIMX (game profile)" : "Mouse method: Classic (game profile)");
+            PlayOptions o;
+            o.keysOnlyInXenia = true;
+            o.sensKeys = false;
+            o.stop = &g_stop;
+            RunStickLoop(*x, g, o, OnStick, OnStickStatus, &k);
+            UnmapViewOfFile(view);
+        } else {
+            Log("play in Xenia: mouse stick not shared (error %lu)", GetLastError());
+            OverlaySet(1, "Mouse stick unavailable: see the Studio log");
+            while (x->Alive() && !g_stop) Sleep(200);
+        }
+        if (map) CloseHandle(map);
     }
     OverlayStop();
     Log("play in Xenia: ended");
@@ -224,7 +292,8 @@ void Job(std::string exe, std::string game, uint32_t wanted, std::string padProf
 
 }  // namespace
 
-void XeniaPlayStart(const std::string& xeniaExe, const std::string& gamePath, uint32_t titleId, const std::string& padProfile) {
+void XeniaPlayStart(const std::string& xeniaExe, const std::string& gamePath, uint32_t titleId, const std::string& padProfile,
+                    const EffectiveMouseSettings& mouse) {
     InstallCrashGuard();
     {
         std::lock_guard<std::mutex> l(g_lock);
@@ -233,7 +302,7 @@ void XeniaPlayStart(const std::string& xeniaExe, const std::string& gamePath, ui
         g_view.state = PLAYJOB_STARTING;
     }
     g_stop = false;
-    std::thread(Job, xeniaExe, gamePath, titleId, padProfile).detach();
+    std::thread(Job, xeniaExe, gamePath, titleId, padProfile, mouse).detach();
 }
 
 void XeniaPlayStop() { g_stop = true; }
@@ -241,6 +310,14 @@ void XeniaPlayStop() { g_stop = true; }
 bool XeniaPlayBusy() {
     std::lock_guard<std::mutex> l(g_lock);
     return g_view.state == PLAYJOB_STARTING || g_view.state == PLAYJOB_WAITING || g_view.state == PLAYJOB_PLAYING;
+}
+
+bool XeniaPlayTakeAim(uint32_t& titleId, int32_t& sens, bool& invert) {
+    std::lock_guard<std::mutex> l(g_lock);
+    if (!g_aimPending) return false;
+    g_aimPending = false;
+    titleId = g_aimTitle; sens = g_aimSens; invert = g_aimInvert;
+    return true;
 }
 
 PlayJobView XeniaPlayView() {
