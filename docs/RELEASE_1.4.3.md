@@ -2,76 +2,106 @@
 
 # X360Remap 1.4.3
 
+**The Studio for Windows is rebuilt: your whole library as covers, one page per game, an overlay for Xenia, and an installer.** On the console, the Games page gets the same covers, and devices plugged in at power-on now start by themselves.
+
 > **Testers wanted:** share your logs, feedback and videos in the **[1.4.3 testers discussion](https://github.com/HB-Agadir/x360remap/discussions/17)**.
 
 > **Offline only.** Taking a modified console onto Xbox Live can get it banned by Microsoft.
 
-Play Xbox 360 games with a USB keyboard and mouse: the console sees a normal controller.
-Three parts in this release: the console plugin, the console Studio, and the Studio for Windows
-(now an MSI installer). All three show **1.4.3** on their Support page / log.
+## Downloads
 
-## Tested on the console (one Slim, X360Remap installed on a USB stick)
+| File | For |
+|---|---|
+| **`X360Remap_1.4.3_console.zip`** | The Xbox 360: plugin, console Studio, Aurora cover, illustrated guide |
+| **`X360RemapStudio-1.4.3-x64.msi`** | Windows, with an installer (new) |
+| **`X360RemapStudio-1.4.3-win64.zip`** | Windows, without installing |
 
-- **Direct aim** (the mouse moves the game camera, no stick emulation): Metro 2033 and
-  Metro Last Light. In Metro 2033 the camera search found the camera, the player confirmed it,
-  and the line was saved and used after a restart.
-- **Console Studio, Games page**: your library is now a row of large covers you move through with the
-  controller or the mouse. Each game has its own page: direct aim, keys, turbo and macros, mouse
-  settings. The pages are named Remap and Games like on Windows, and "How it works" lists the new shortcuts.
-- **Shared camera lines**: a line found by one player can be sent from the Studio for Windows
-  and fetched by others, from the game page. It is marked "test" until 5 different players found
-  the same one. The Studio for Windows asks once, at the first start, if you want to share
-  the lines you find. Nothing is shared without your yes.
-- **Health Check** in Troubleshooting, with a description you can type with the USB keyboard
-  (accents, Shift, AltGr). Send a report from there.
-- **Keyboard and mouse dongles** (one receiver): keyboard and mouse play as one player.
-- **Controllers**: a USB controller that already worked (0079:0006) still works.
-- **Devices plugged at power-on** start working by themselves, without replugging: the plugin
-  restarts only the USB ports that hold a controller, keyboard or mouse. A USB stick or hard drive
-  is never restarted, on any port (tested with the stick on a front port where a keyboard was used).
-- **Swap players (Win+Shift+S)**: the controller becomes player 1 and the keyboard and mouse
-  player 2, both keep working. Press again to swap back. The choice stays after a restart.
-- **USB port assistant** (Troubleshooting): each plug now names its own port, even after a quick
-  replug; ports already named show green at once. Use "Start again" once if your old map looked off.
-- **Studio for Windows**:
-  - redesigned: Remap, Games (your Aurora library with covers), PC overlay, guide;
-  - play in Xenia with direct aim, using the game profile's sensitivity and invert;
-  - F5/F6/F7 are no longer used while you play from the Studio (they are Xenia shortcuts);
-    F12 off gives the mouse clicks back to the PC;
-  - "Put the Studio's cover in Aurora" in Install & repair: the Studio gets its own tile in Aurora.
+## New Studio for Windows
 
-## Should work, not tested by us yet (Known issues)
+### All your games on one page
 
-- **Controllers that refused to start** (two reports of 15 December: 2563:0575 and 3537:2106).
-  The plugin now skips the step those controllers refuse. Tested only on the PC with recorded
-  data, not on those controllers. If yours still does not work, send a report from the Health Check.
-- **DS4 / PS4 controller keep-alive** (issue #14): waiting for the tester's log.
-- **Four more USB controllers** set up from x360ce's most-used settings: not tried on real pads.
-- **Setting up an unknown USB controller from the PC** (guided stick and trigger capture): not tried on a real pad yet.
-- **Public camera list**: shared lines are published once a day in `cameras/` of this repository,
-  without any player id. New in this release, not run yet on real sharing between 5 players.
-- **MSI installer**: built and checked on one PC.
-- **Dashboard / kernel**: only 17559 (the last one) is supported. On 17526 or older the plugin
-  does not start: update your console to 17559 (for example with J-Runner).
-- **Console without a hard drive, or Fat / E models**: we test on one Slim only. Tell us your model
-  in the GitHub discussion.
+![Games page: console and PC games as covers](https://raw.githubusercontent.com/HB-Agadir/X360Remap/main/docs/media/1.4.3/win_games.webp)
 
-## Problem reports
+- **Your console's Aurora library and your PC games together**, as covers you browse with the wheel, the arrows or a letter.
+- It finds **ISO, extracted folders, GOD and XBLA** games in the folders you choose.
+- Covers come from XboxUnity, from Aurora, or from your own picture.
+- **Play in Xenia** and **Camera Finder** are right under the cover.
 
-The Studio sends a problem report only when you click Send a report. It contains the plugin and
-Studio logs, your console model, your USB port map, the plugin lines of launch.ini and what you
-typed. IP addresses and your Windows user folder are hidden. You can add your name and GitHub login
-in the Studio for Windows (Console connection > Problem reports) so we can answer you on GitHub.
-Reports go to a private place first; a solved one may be published without your personal data.
-Shared camera lines: if you said yes, the Studio for Windows sends each new line you find by itself,
-with the game's name and a random number that counts you once (not your name or email). Yes or no, it
-asks the server for the lines of the games in your library. Change your choice in File > Address sharing.
+### One page per game
+
+![Game page of Metro 2033](https://raw.githubusercontent.com/HB-Agadir/X360Remap/main/docs/media/1.4.3/win_game_page.webp)
+
+- Sensitivity, dead zone, smoothing, curve, stick layout and mouse method, **saved for that game only**.
+- It tells you at a glance if **direct aim** is ready, on the console and in Xenia.
+- Direct aim in Xenia now uses the sensitivity and invert of the game's profile.
+
+### Direct aim found by one player helps the others
+
+- When Camera Finder finds a game's camera, you can **share the line**. Other players get it on the game's page and press **Try it**.
+- A line is marked **confirmed once 5 different players have it**. The [public list](https://github.com/HB-Agadir/x360remap/tree/main/cameras) is updated once a day.
+- **You choose:** the Studio asks once, and shares nothing without your yes.
+
+### An overlay for Xenia
+
+![In-game display page](https://raw.githubusercontent.com/HB-Agadir/X360Remap/main/docs/media/1.4.3/win_display.webp)
+
+- Your **keyboard and mouse drawn over the game**, with the keys of the running game's profile.
+- **FPS, CPU, GPU and memory** on screen. **F8** shows or hides everything.
+- F5, F6 and F7 are free again for Xenia. **F12** turns aiming off and gives the mouse back to the PC.
+
+### Easier to set up
+
+![How it works page](https://raw.githubusercontent.com/HB-Agadir/X360Remap/main/docs/media/1.4.3/win_guide.webp)
+
+- **How it works** is now one page with three paths: play on the PC, play on the console, set up the console.
+- **Install & repair:** choose the hard drive or a USB stick.
+- **Studio cover in Aurora:** one click in the *File* menu.
+- **Unknown USB controller?** Plug it into the PC and the Studio guides you through the sticks, triggers and buttons.
+- The Remap page is clearer, and **Send** turns green when there are changes to send.
+
+## New on the console
+
+| Games | One page per game |
+|---|---|
+| ![Console Games page](https://raw.githubusercontent.com/HB-Agadir/X360Remap/main/docs/guide/img/games_en.webp) | ![Console game page](https://raw.githubusercontent.com/HB-Agadir/X360Remap/main/docs/guide/img/game_en.webp) |
+
+- **Games as large covers**, with the controller or the mouse. Each game has its page: direct aim, keys, turbo and macros, mouse settings.
+- **No more replugging:** a controller, keyboard or mouse plugged in at power-on starts by itself after about 40 seconds, on any port of the console. Behind a USB hub, replug it. A USB stick or hard drive is never restarted.
+- **Slim restarting about 5 s after Aurora loads:** 1.4.2 reset two fixed USB ports, which is wrong on some Slims. 1.4.3 resets only the ports where it sees your devices.
+- **Swap players with Win+Shift+S:** the controller becomes player 1 and the keyboard and mouse player 2. Press again to swap back.
+- **Keyboard and mouse dongles** (one receiver for both) play as one player.
+- **Health Check** in Troubleshooting: describe the problem with your USB keyboard and send the report from the console.
+- **USB port assistant:** a drawing of your console shows which port is which.
+- **Illustrated guide** in English and Brazilian Portuguese, in the zip.
+
+## What we tested
+
+On one Slim console (dashboard 17559, X360Remap on a USB stick) and one PC:
+
+- Direct aim in **Metro 2033** and **Metro Last Light** on the console.
+- The new Games pages, the start at power-on, Win+Shift+S, the dongles, the Health Check and the USB port assistant.
+
+## Known issues
+
+- **Dashboard 17559 only.** On 17526 or older the plugin does not start: update the console first (for example with J-Runner).
+- **Controllers that refused to start** (2563:0575 and 3537:2106): a fix is included, but not tried on the real controllers.
+- **Slim restart of 1.4.2:** not confirmed yet by the tester who reported it.
+- **DS4 / PS4 controller** (issue #14): a change is included, waiting for a tester's log.
+- **Four more USB controllers** were added, and the guided setup of an unknown controller is new: neither was tried on real controllers.
+- **Fat and E consoles, and consoles without a hard drive**, were not tested. Tell us your model in the discussion.
+- **MSI installer:** checked on one PC only.
 
 ## Install
 
-- Console: `X360Remap_1.4.3_console.zip`. Copy `X360Remap.xex` and the `X360RemapStudio` folder
-  (see `X360Remap_Guide.html` in the zip, English and Brazilian Portuguese), or let the Studio for Windows install it.
-  The zip also has the Studio's Aurora cover in `Aurora_cover`; the guide says where it goes.
-- Windows: run `X360RemapStudio-1.4.3-x64.msi`, or unzip `X360RemapStudio-1.4.3-win64.zip` to use it
-  without installing.
-- Install the plugin and the console Studio together: both must show 1.4.3.
+1. **Console:** unzip `X360Remap_1.4.3_console.zip` and follow `X360Remap_Guide.html`, or let the Studio for Windows install it.
+2. **Windows:** run the `.msi`, or unzip the `-win64.zip`.
+3. Install the plugin and the console Studio **together**: both must show **1.4.3**.
+
+<details>
+<summary><b>What is sent, and when</b></summary>
+
+- **Problem reports** leave only when you click *Send a report*. They hold the plugin and Studio logs, your console model, your USB port map, the plugin lines of `launch.ini` and what you typed. IP addresses and your Windows user folder are hidden. You can add your name and GitHub login so we can answer you. Reports go to a private place first; a solved one may be published without your personal data.
+- **Camera lines:** if you said yes, the Studio for Windows sends each new line you find, with the game's name and a random number that counts you once. Not your name or email.
+- Yes or no, the Studio asks the server for the lines of the games in your library. Change your choice in *File > Address sharing*.
+
+</details>
