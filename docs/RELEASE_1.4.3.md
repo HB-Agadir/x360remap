@@ -2,7 +2,7 @@
 
 # X360Remap 1.4.3
 
-> **Testers wanted:** share your logs, feedback and videos in the **[1.4.3 testers discussion](https://github.com/HB-Agadir/x360remap/discussions)**.
+> **Testers wanted:** share your logs, feedback and videos in the **[1.4.3 testers discussion](https://github.com/HB-Agadir/x360remap/discussions/17)**.
 
 > **Offline only.** Taking a modified console onto Xbox Live can get it banned by Microsoft.
 
